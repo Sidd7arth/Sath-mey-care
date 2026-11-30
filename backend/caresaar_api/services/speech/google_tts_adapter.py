@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,10 +10,9 @@ from typing import ClassVar, Protocol
 
 import httpx
 from google.auth.exceptions import GoogleAuthError
-from google.auth.transport.requests import Request as GoogleAuthRequest
-from google.oauth2 import service_account
 
 from caresaar_api.config.settings import Settings
+from caresaar_api.services.speech.google_auth import google_speech_auth_headers
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,6 @@ class GoogleTtsAdapter:
     """Calls Google Cloud Text-to-Speech v1 synthesize endpoint."""
 
     _SYNTHESIZE_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
-    _SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 
     _DEFAULT_VOICES: ClassVar[dict[str, str]] = {
         "hi-IN": "hi-IN-Standard-A",
@@ -71,21 +70,6 @@ class GoogleTtsAdapter:
             and Path(cred_path).is_file()
         )
 
-    def _obtain_access_token(self) -> str:
-        if self._access_token_override:
-            return self._access_token_override
-        cred_path = self._settings.google_application_credentials
-        if not cred_path or not Path(cred_path).is_file():
-            raise RuntimeError("Google Cloud credentials missing.")
-        creds = service_account.Credentials.from_service_account_file(
-            cred_path,
-            scopes=list(self._SCOPES),
-        )
-        creds.refresh(GoogleAuthRequest())
-        if not creds.token:
-            raise RuntimeError("Failed to refresh Google Cloud access token.")
-        return str(creds.token)
-
     async def synthesize(self, data: TtsInput) -> TtsAsset:
         lang = "hi-IN" if data.language_code.startswith("hi") else "en-IN"
         voice_name = self._DEFAULT_VOICES[lang]
@@ -103,7 +87,11 @@ class GoogleTtsAdapter:
             )
 
         try:
-            token = self._obtain_access_token()
+            headers = await asyncio.to_thread(
+                google_speech_auth_headers,
+                self._settings.google_application_credentials,
+                self._access_token_override,
+            )
         except (GoogleAuthError, OSError, RuntimeError, ValueError):
             return TtsAsset(
                 available=False,
@@ -131,10 +119,7 @@ class GoogleTtsAdapter:
             ) as client:
                 response = await client.post(
                     self._SYNTHESIZE_URL,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json=body,
                 )
         except httpx.TimeoutException:

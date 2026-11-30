@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import os
+from hashlib import sha256
 from pathlib import Path
 
 import flet as ft
+from flet_audio_recorder import AudioRecorder  # type: ignore[import-untyped]
+from flet_secure_storage import SecureStorage  # type: ignore[import-untyped]
 
+from caresaar.audio.recording.android_recorder import AndroidWavRecorder
 from caresaar.core.error.errors import ClientError, ErrorKind
-from caresaar.core.network.api_client import CaresaarApiClient
+from caresaar.core.network.api_client import CaresaarApiClient, RemoteTranscript
 from caresaar.core.ui.strings import get_strings
 from caresaar.core.ui.theme import DEFAULT_THEME
 from caresaar.feature.home.presenter import HomeSummary
 from caresaar.feature.onboarding.presenter import PatientSetupPresenter, load_backend_origin
+from caresaar.feature.recording.android_view import AndroidConsultationView
+from caresaar.feature.transcript.android_history import AndroidTranscriptHistory
 
 
 async def show_home(page: ft.Page) -> None:
@@ -25,18 +31,22 @@ async def show_home(page: ft.Page) -> None:
 
     origin = load_backend_origin()
     directory = os.getenv("FLET_APP_STORAGE_DATA")
-    setup = (
-        PatientSetupPresenter(CaresaarApiClient(origin, timeout_seconds=15), Path(directory))
-        if origin and directory
-        else None
-    )
+    api = CaresaarApiClient(origin, timeout_seconds=45) if origin and directory else None
+    setup = PatientSetupPresenter(api, Path(directory)) if api and directory else None
+    recorder_service = AudioRecorder()
+    secure_storage = SecureStorage()
+    session_key = f"caresaar-refresh-{sha256(origin.encode()).hexdigest()}" if origin else None
     language = "en"
     summary: HomeSummary | None = None
     setting_up = False
     creating_account = False
     busy = False
+    restoring_session = False
+    retry_restore = False
     feedback: str | None = None
     notice: str | None = None
+    consultation: AndroidConsultationView | None = None
+    history: AndroidTranscriptHistory | None = None
     content = ft.Column(
         spacing=20,
         scroll=ft.ScrollMode.AUTO,
@@ -48,6 +58,14 @@ async def show_home(page: ft.Page) -> None:
     name = ft.TextField(max_length=120, capitalization=ft.TextCapitalization.WORDS)
 
     def render() -> None:
+        if consultation is not None:
+            content.controls = [consultation.control]
+            page.update()
+            return
+        if history is not None:
+            content.controls = [history.control]
+            page.update()
+            return
         strings = get_strings(language)
         title = strings["app_title"]
         page.title = title
@@ -60,6 +78,10 @@ async def show_home(page: ft.Page) -> None:
                 on_click=change_language,
             ),
         ]
+        if restoring_session:
+            content.controls.append(ft.Text(strings["restoring_sign_in"], size=18))
+            page.update()
+            return
         signed_in = bool(setup and setup.signed_in)
         if setting_up:
             if setup is None:
@@ -97,17 +119,6 @@ async def show_home(page: ft.Page) -> None:
                             on_click=switch_account_mode,
                         )
                     )
-            if notice:
-                content.controls.append(
-                    ft.Semantics(content=ft.Text(strings[notice], size=18), live_region=True)
-                )
-            if feedback:
-                content.controls.append(
-                    ft.Semantics(
-                        content=ft.Text(strings[feedback], size=18, color=theme.error_fg),
-                        live_region=True,
-                    )
-                )
         else:
             profile = summary.patient if summary else None
             details: list[ft.Control] = [
@@ -134,6 +145,11 @@ async def show_home(page: ft.Page) -> None:
                 )
             )
             if not signed_in:
+                if retry_restore:
+                    content.controls.append(ft.FilledButton(
+                        strings["retry_saved_sign_in"], height=theme.button_min_height_px,
+                        on_click=restore_sign_in,
+                    ))
                 content.controls.append(
                     ft.FilledButton(
                         strings["set_up_profile"],
@@ -141,6 +157,30 @@ async def show_home(page: ft.Page) -> None:
                         on_click=open_setup,
                     )
                 )
+            elif profile is not None:
+                content.controls.extend([
+                    ft.FilledButton(
+                        strings["nav_recording"],
+                        height=theme.button_min_height_px,
+                        on_click=open_consultation,
+                    ),
+                    ft.OutlinedButton(
+                        strings["saved_transcripts"],
+                        height=theme.button_min_height_px,
+                        on_click=open_history,
+                    ),
+                ])
+        if notice:
+            content.controls.append(
+                ft.Semantics(content=ft.Text(strings[notice], size=18), live_region=True)
+            )
+        if feedback:
+            content.controls.append(
+                ft.Semantics(
+                    content=ft.Text(strings[feedback], size=18, color=theme.error_fg),
+                    live_region=True,
+                )
+            )
         if signed_in or setting_up:
             content.controls.append(
                 ft.OutlinedButton(
@@ -163,6 +203,122 @@ async def show_home(page: ft.Page) -> None:
         setting_up = True
         render()
 
+    async def remember_sign_in() -> bool:
+        if setup is None or session_key is None or not setup.refresh_token:
+            return False
+        try:
+            await secure_storage.set(session_key, setup.refresh_token)
+        except (RuntimeError, TimeoutError, ValueError):
+            return False
+        return True
+
+    async def remove_saved_sign_in() -> bool:
+        if session_key is None:
+            return True
+        try:
+            await secure_storage.remove(session_key)
+        except (RuntimeError, TimeoutError, ValueError):
+            return False
+        return True
+
+    async def restore_sign_in() -> None:
+        nonlocal busy, restoring_session, retry_restore, feedback, notice, setting_up, summary, language
+        if setup is None or session_key is None or busy:
+            return
+        busy = restoring_session = True
+        retry_restore = False
+        render()
+        try:
+            refresh_token = await secure_storage.get(session_key)
+            if not isinstance(refresh_token, str) or not refresh_token:
+                return
+            await asyncio.to_thread(setup.restore_session, refresh_token)
+            notice = None if await remember_sign_in() else "session_storage_unavailable"
+            summary = await asyncio.to_thread(setup.load_primary_profile)
+            setting_up = summary is None or summary.patient is None
+            if summary is not None and summary.patient is not None:
+                language = summary.patient.preferred_language
+            feedback = None
+        except ClientError as exc:
+            setup.sign_out()
+            summary = None
+            if exc.kind == ErrorKind.UNAUTHORIZED:
+                setting_up = True
+                feedback = "sign_in_again"
+                if not await remove_saved_sign_in():
+                    notice = "session_storage_unavailable"
+            else:
+                setting_up = False
+                retry_restore = True
+                feedback = "restore_sign_in_failed"
+        except (RuntimeError, TimeoutError, ValueError):
+            notice = "session_storage_unavailable"
+        finally:
+            busy = restoring_session = False
+            render()
+
+    def close_consultation() -> None:
+        nonlocal consultation
+        consultation = None
+        render()
+
+    async def expire_session() -> None:
+        nonlocal consultation, history, summary, setting_up, feedback
+        if setup is not None:
+            setup.sign_out()
+        consultation = None
+        history = None
+        summary = None
+        setting_up = True
+        feedback = "sign_in_again"
+        await restore_sign_in()
+
+    def show_consultation(saved_transcript: RemoteTranscript | None = None) -> None:
+        nonlocal consultation
+        if api is None or setup is None or summary is None or summary.patient is None:
+            return
+        account_dir = setup.account_data_dir
+        if account_dir is None:
+            return
+        temporary_directory = os.getenv("FLET_APP_STORAGE_TEMP")
+        recording_dir = (
+            Path(temporary_directory) / "consultations" / account_dir.name
+            if temporary_directory else account_dir / "recordings"
+        )
+        consultation = AndroidConsultationView(
+            page=page,
+            api=api,
+            recorder=AndroidWavRecorder(recorder_service, recording_dir),
+            patient_id=summary.patient.id,
+            language=language,
+            on_back=close_consultation,
+            on_session_expired=expire_session,
+            saved_transcript=saved_transcript,
+        )
+        render()
+
+    async def open_consultation() -> None:
+        show_consultation()
+
+    def close_history() -> None:
+        nonlocal history
+        history = None
+        render()
+
+    async def open_history() -> None:
+        nonlocal history
+        if api is None or summary is None or summary.patient is None or history is not None:
+            return
+        history = AndroidTranscriptHistory(
+            page, api, summary.patient, language, show_consultation, close_history, expire_session
+        )
+        render()
+        await history.load()
+
+    async def on_lifecycle(event: ft.AppLifecycleStateChangeEvent) -> None:
+        if consultation is not None:
+            await consultation.on_lifecycle(event)
+
     async def switch_account_mode() -> None:
         nonlocal creating_account, feedback, notice
         if busy:
@@ -175,7 +331,7 @@ async def show_home(page: ft.Page) -> None:
         render()
 
     async def submit() -> None:
-        nonlocal busy, creating_account, feedback, language, notice, setting_up, summary
+        nonlocal busy, creating_account, feedback, language, notice, retry_restore, setting_up, summary
         if busy or setup is None:
             return
         authenticating = not setup.signed_in
@@ -212,6 +368,10 @@ async def show_home(page: ft.Page) -> None:
                 summary = await asyncio.to_thread(setup.sign_in, email_value, password_value)
             else:
                 summary = await asyncio.to_thread(setup.set_up_profile, name_value, language)
+            if authenticating and setup.signed_in:
+                retry_restore = False
+                if not await remember_sign_in():
+                    notice = "session_storage_unavailable"
             if summary is not None and summary.patient is not None:
                 language = summary.patient.preferred_language
                 setting_up = False
@@ -229,11 +389,20 @@ async def show_home(page: ft.Page) -> None:
             render()
 
     async def back_or_sign_out() -> None:
-        nonlocal setting_up, creating_account, feedback, notice, summary
+        nonlocal busy, setting_up, creating_account, feedback, notice, retry_restore, summary
         if busy:
             return
-        if setup is not None:
+        if setup is not None and setup.signed_in:
+            busy = True
+            render()
+            cleared = await remove_saved_sign_in()
+            busy = False
+            if not cleared:
+                feedback = "secure_sign_out_failed"
+                render()
+                return
             setup.sign_out()
+            retry_restore = False
         email.value = ""
         password.value = ""
         confirm_password.value = ""
@@ -245,5 +414,7 @@ async def show_home(page: ft.Page) -> None:
         summary = None
         render()
 
+    page.on_app_lifecycle_state_change = on_lifecycle
     page.add(ft.SafeArea(content, expand=True, minimum_padding=24))
     render()
+    await restore_sign_in()

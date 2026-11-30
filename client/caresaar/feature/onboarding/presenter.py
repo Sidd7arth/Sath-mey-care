@@ -46,17 +46,29 @@ def load_backend_origin() -> str | None:
 
 
 class PatientSetupPresenter:
-    """Tracks the signed-in session in memory and owns the patient ID handoff."""
+    """Manages the active session and profile for the signed-in account."""
 
     def __init__(self, api: CaresaarApiClient, app_data: Path) -> None:
         self._api = api
         backend_key = sha256(api.base_url.encode("utf-8")).hexdigest()
         self._account_root = app_data / "accounts" / backend_key
         self._user_id: UUID | None = None
+        self._refresh_token: str | None = None
 
     @property
     def signed_in(self) -> bool:
         return self._user_id is not None
+
+    @property
+    def refresh_token(self) -> str | None:
+        return self._refresh_token
+
+    @property
+    def account_data_dir(self) -> Path | None:
+        """App-private directory shared by this account's Android features."""
+        if self._user_id is None:
+            return None
+        return self._account_root / str(self._user_id)
 
     def sign_in(self, email: str, password: str) -> HomeSummary | None:
         return self._open_session(self._api.sign_in(email.strip(), password))
@@ -65,16 +77,27 @@ class PatientSetupPresenter:
         session = self._api.sign_up(email.strip(), password)
         return self._open_session(session) if session is not None else None
 
-    def _open_session(self, session: RemoteSession) -> HomeSummary | None:
+    def restore_session(self, refresh_token: str) -> None:
+        self._activate_session(self._api.refresh_session(refresh_token))
+
+    def load_primary_profile(self) -> HomeSummary | None:
+        if self._user_id is None:
+            raise ClientError(ErrorKind.UNAUTHORIZED, "Sign in to load your profile.")
+        patient = self._api.get_primary_patient()
+        return self._save_profile(self._user_id, patient) if patient else None
+
+    def _activate_session(self, session: RemoteSession) -> None:
         self._api.set_bearer_token(session.access_token)
+        self._user_id = session.user_id
+        self._refresh_token = session.refresh_token
+
+    def _open_session(self, session: RemoteSession) -> HomeSummary | None:
+        self._activate_session(session)
         try:
-            remote_patient = self._api.get_primary_patient()
-            summary = self._save_profile(session.user_id, remote_patient) if remote_patient else None
+            return self.load_primary_profile()
         except ClientError:
             self.sign_out()
             raise
-        self._user_id = session.user_id
-        return summary
 
     def set_up_profile(self, display_name: str, language: str) -> HomeSummary:
         if self._user_id is None:
@@ -87,6 +110,7 @@ class PatientSetupPresenter:
     def sign_out(self) -> None:
         self._api.set_bearer_token(None)
         self._user_id = None
+        self._refresh_token = None
 
     def _save_profile(self, user_id: UUID, remote_patient: RemotePatient) -> HomeSummary:
         if remote_patient.owner_user_id != str(user_id):

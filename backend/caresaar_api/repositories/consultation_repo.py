@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, status
 
+from caresaar_api.schemas.consultations import TranscriptSummary
 from caresaar_api.schemas.contracts import (
     CaregiverCreate,
     EscalationStatus,
@@ -46,6 +47,7 @@ class ConsultationRecord:
     audio_sample_rate_hz: int | None
     audio_duration_seconds: float | None
     transcript_text: str | None
+    original_transcript_text: str | None
     detected_language: str | None
     transcription_status: TranscriptionStatus
     edited_by_user: bool
@@ -188,6 +190,12 @@ CREATE TABLE IF NOT EXISTS consultations (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS consultation_original_transcripts (
+    consultation_id TEXT PRIMARY KEY REFERENCES consultations(id) ON DELETE CASCADE,
+    transcript_text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_consultations_patient_recorded ON consultations(patient_id, recorded_at);
 
 CREATE TABLE IF NOT EXISTS prescriptions (
     id TEXT PRIMARY KEY,
@@ -409,7 +417,16 @@ class BackendStateRepository:
         self, consultation_id: str, actor_user_id: str
     ) -> ConsultationRecord:
         row = self._conn.execute(
-            "SELECT * FROM consultations WHERE id = ?",
+            """
+            SELECT consultations.*,
+                COALESCE(original.transcript_text,
+                    CASE WHEN edited_by_user = 0 THEN consultations.transcript_text END
+                ) AS original_transcript_text
+            FROM consultations
+            LEFT JOIN consultation_original_transcripts AS original
+                ON original.consultation_id = consultations.id
+            WHERE consultations.id = ?
+            """,
             (consultation_id,),
         ).fetchone()
         if row is None:
@@ -419,6 +436,23 @@ class BackendStateRepository:
             )
         self.assert_patient_access(row["patient_id"], actor_user_id)
         return self._row_to_consultation(row)
+
+    def list_transcripts_for_actor(
+        self, patient_id: str, actor_user_id: str, *, limit: int, offset: int
+    ) -> list[TranscriptSummary]:
+        self.assert_patient_access(patient_id, actor_user_id)
+        rows = self._conn.execute(
+            """
+            SELECT id AS consultation_id, COALESCE(recorded_at, created_at) AS recorded_at
+            FROM consultations
+            WHERE patient_id = ? AND transcription_status = 'SUCCEEDED'
+                AND length(trim(transcript_text)) > 0
+            ORDER BY recorded_at DESC, id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (patient_id, limit, offset),
+        ).fetchall()
+        return [TranscriptSummary.model_validate(dict(row)) for row in rows]
 
     def attach_audio(
         self,
@@ -465,12 +499,20 @@ class BackendStateRepository:
         self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
+            if transcription_status == TranscriptionStatus.SUCCEEDED and transcript_text:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO consultation_original_transcripts
+                    (consultation_id, transcript_text) VALUES (?, ?)
+                    """,
+                    (consultation_id, transcript_text),
+                )
             self._conn.execute(
                 """
                 UPDATE consultations
                 SET transcription_status = ?, transcript_text = ?, detected_language = ?,
                     edited_by_user = 0, error_code = ?, error_message = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND edited_by_user = 0
                 """,
                 (
                     transcription_status.value,
@@ -493,6 +535,15 @@ class BackendStateRepository:
         self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO consultation_original_transcripts
+                (consultation_id, transcript_text)
+                SELECT id, transcript_text FROM consultations
+                WHERE id = ? AND edited_by_user = 0 AND length(trim(transcript_text)) > 0
+                """,
+                (consultation_id,),
+            )
             self._conn.execute(
                 """
                 UPDATE consultations
@@ -1424,6 +1475,7 @@ class BackendStateRepository:
             audio_sample_rate_hz=row["audio_sample_rate_hz"],
             audio_duration_seconds=row["audio_duration_seconds"],
             transcript_text=row["transcript_text"],
+            original_transcript_text=row["original_transcript_text"],
             detected_language=row["detected_language"],
             transcription_status=TranscriptionStatus(row["transcription_status"]),
             edited_by_user=bool(row["edited_by_user"]),

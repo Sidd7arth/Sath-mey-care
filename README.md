@@ -48,7 +48,7 @@ Run the desktop client shell:
 
 ## Android foundation
 
-The Android home screen opens in English or Hindi. Use **Set up profile** to sign in or create a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Sign in again after fully closing the app or when the session expires.
+The Android home screen opens in English or Hindi. Use **Set up profile** to sign in or create a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Android secure storage holds the refresh token, which the app exchanges and rotates when it opens. **Sign out** clears the saved sign-in on the device.
 
 For account access, configure the backend with `AUTH_MODE=supabase`, `SUPABASE_URL`, and `SUPABASE_PUBLISHABLE_KEY`, then expose it over HTTPS. Supply its public HTTPS origin in `client/assets/backend-url.txt` before building the APK. The file is gitignored and should contain only the origin, such as `https://care.example.com`. The app shows an unavailable state when the origin is absent. Enable email sign-up in Supabase Auth to allow first-time users to register.
 
@@ -64,6 +64,12 @@ From the repository root on Linux, install the Android build extra and build a t
 Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The APK is written to `client/build/apk/caresaar.apk`. To test on a USB-debugging-enabled phone, run `adb devices`, then `adb install -r client/build/apk/caresaar.apk`. Open **Caresaar** and choose **Set up profile**. With a configured backend, sign in, save the profile, and verify that the same profile appears after signing out and back in.
 
 On WSL, Windows `adb.exe` can install the APK on a phone connected to Windows. Use the APK's Windows path from `wslpath -w client/build/apk/caresaar.apk`.
+
+After signing in and saving a profile, open **Record Consultation**. Confirm consent, allow microphone access, and record a short clip. The current Android screen stops at 55 seconds to stay within the backend's 60-second WAV limit. Tap **Upload & Transcribe**, then review and save the text. Leaving the foreground during recording discards the unfinished clip. The device keeps audio in app-private storage and removes the local clip after successful transcription or discard.
+
+To reopen a transcript, choose **Saved transcripts** on the home screen and tap the consultation date. The list includes earlier successfully transcribed and manually saved consultations for the signed-in patient.
+
+Live transcription requires the Google Cloud Speech-to-Text API enabled for the backend project, `GOOGLE_CLOUD_PROJECT_ID`, and `GOOGLE_APPLICATION_CREDENTIALS` pointing to a backend-only credentials file. For local testing, `gcloud auth application-default login` creates an Application Default Credentials file. Set its quota project with `gcloud auth application-default set-quota-project PROJECT_ID` if needed. Use a dedicated service account for shared deployments. The recorder uses Hindi or English based on the app language. **Enter transcript manually** is available when speech-to-text is unavailable. Android passes the `consultation_id` to the optional `on_transcript_reviewed` callback on `AndroidConsultationView` after the user saves and continues. Provide this callback when connecting the prescription review screen.
 
 ## Database migrations
 

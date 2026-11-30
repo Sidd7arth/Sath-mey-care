@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 
 from caresaar_api.controllers.consultation_controller import ConsultationController
 from caresaar_api.middleware.auth import AuthenticatedActor, require_authenticated_actor
@@ -14,6 +14,7 @@ from caresaar_api.schemas.consultations import (
     AudioUploadResponse,
     ConsultationResponse,
     PatientResponse,
+    TranscriptHistoryResponse,
     TranscriptResponse,
 )
 from caresaar_api.schemas.contracts import ConsultationCreate, PatientCreate, TranscriptUpdate
@@ -101,14 +102,31 @@ async def transcribe_consultation(
 
 
 @router.get(
+    "/patients/{patient_id}/transcripts", response_model=TranscriptHistoryResponse,
+)
+async def list_patient_transcripts(
+    patient_id: UUID,
+    response: Response,
+    actor: Annotated[AuthenticatedActor, Depends(require_authenticated_actor)],
+    controller: Annotated[ConsultationController, Depends(get_consultation_controller)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    offset: Annotated[int, Query(ge=0, le=2**63 - 101)] = 0,
+) -> TranscriptHistoryResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    return controller.list_transcripts(str(patient_id), actor, limit=limit, offset=offset)
+
+
+@router.get(
     "/consultations/{consultation_id}/transcript",
     response_model=TranscriptResponse,
 )
 async def get_consultation_transcript(
     consultation_id: UUID,
+    response: Response,
     actor: Annotated[AuthenticatedActor, Depends(require_authenticated_actor)],
     controller: Annotated[ConsultationController, Depends(get_consultation_controller)],
 ) -> TranscriptResponse:
+    response.headers["Cache-Control"] = "private, no-store"
     return controller.get_transcript(str(consultation_id), actor)
 
 

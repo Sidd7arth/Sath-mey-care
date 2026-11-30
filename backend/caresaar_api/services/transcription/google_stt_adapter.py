@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,11 +10,10 @@ from typing import Any, Protocol
 
 import httpx
 from google.auth.exceptions import GoogleAuthError
-from google.auth.transport.requests import Request as GoogleAuthRequest
-from google.oauth2 import service_account
 
 from caresaar_api.config.settings import Settings
 from caresaar_api.schemas.contracts import TranscriptionStatus
+from caresaar_api.services.speech.google_auth import google_speech_auth_headers
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,6 @@ class GoogleSttAdapter:
     """Calls Google Cloud Speech-to-Text v1 synchronous recognize endpoint."""
 
     _RECOGNIZE_URL = "https://speech.googleapis.com/v1/speech:recognize"
-    _SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 
     def __init__(
         self,
@@ -66,21 +65,6 @@ class GoogleSttAdapter:
             and Path(cred_path).is_file()
         )
 
-    def _obtain_access_token(self) -> str:
-        if self._access_token_override:
-            return self._access_token_override
-        cred_path = self._settings.google_application_credentials
-        if not cred_path or not Path(cred_path).is_file():
-            raise RuntimeError("Google Cloud service-account credentials file is missing.")
-        creds = service_account.Credentials.from_service_account_file(
-            cred_path,
-            scopes=list(self._SCOPES),
-        )
-        creds.refresh(GoogleAuthRequest())
-        if not creds.token:
-            raise RuntimeError("Failed to obtain Google Cloud access token.")
-        return str(creds.token)
-
     async def transcribe(self, data: TranscriptionInput) -> TranscriptionResult:
         if not self.is_configured():
             return TranscriptionResult(
@@ -93,7 +77,11 @@ class GoogleSttAdapter:
             )
 
         try:
-            token = self._obtain_access_token()
+            headers = await asyncio.to_thread(
+                google_speech_auth_headers,
+                self._settings.google_application_credentials,
+                self._access_token_override,
+            )
         except (GoogleAuthError, OSError, RuntimeError, ValueError):
             return TranscriptionResult(
                 status=TranscriptionStatus.UNAVAILABLE,
@@ -128,10 +116,7 @@ class GoogleSttAdapter:
             ) as client:
                 response = await client.post(
                     self._RECOGNIZE_URL,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json=body,
                 )
         except httpx.TimeoutException:
@@ -161,6 +146,15 @@ class GoogleSttAdapter:
                 provider_name="google_cloud_stt",
                 error_code="stt_quota_exceeded",
                 error_message="Speech-to-Text quota limit reached. Please try again later.",
+            )
+        if response.status_code in (401, 403):
+            return TranscriptionResult(
+                status=TranscriptionStatus.UNAVAILABLE,
+                transcript_text=None,
+                detected_language=None,
+                provider_name="google_cloud_stt",
+                error_code="stt_access_denied",
+                error_message="Google Cloud did not authorize speech transcription.",
             )
         if response.status_code >= 400:
             return TranscriptionResult(

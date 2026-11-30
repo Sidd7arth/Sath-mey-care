@@ -19,6 +19,7 @@ from caresaar_api.schemas.consultations import (
     AudioUploadResponse,
     ConsultationResponse,
     PatientResponse,
+    TranscriptHistoryResponse,
     TranscriptResponse,
 )
 from caresaar_api.schemas.contracts import ConsultationCreate, PatientCreate, TranscriptionStatus
@@ -60,6 +61,7 @@ def _to_transcript_response(record: ConsultationRecord) -> TranscriptResponse:
         patient_id=record.patient_id,  # type: ignore[arg-type]
         transcription_status=record.transcription_status,
         transcript_text=record.transcript_text,
+        original_transcript_text=record.original_transcript_text,
         detected_language=record.detected_language,
         edited_by_user=record.edited_by_user,
         error_code=record.error_code,
@@ -156,6 +158,11 @@ class ConsultationController:
         actor: AuthenticatedActor,
     ) -> TranscriptResponse:
         rec = self._repo.get_consultation_for_actor(consultation_id, actor.user_id)
+        if rec.edited_by_user:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The transcript already contains user edits.",
+            )
         if not rec.storage_key or not rec.audio_encoding:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -215,6 +222,16 @@ class ConsultationController:
     ) -> TranscriptResponse:
         rec = self._repo.get_consultation_for_actor(consultation_id, actor.user_id)
         return _to_transcript_response(rec)
+
+    def list_transcripts(
+        self, patient_id: str, actor: AuthenticatedActor, *, limit: int, offset: int
+    ) -> TranscriptHistoryResponse:
+        records = self._repo.list_transcripts_for_actor(
+            patient_id, actor.user_id, limit=limit + 1, offset=offset
+        )
+        return TranscriptHistoryResponse(
+            items=records[:limit], next_offset=offset + limit if len(records) > limit else None
+        )
 
     def patch_transcript(
         self,

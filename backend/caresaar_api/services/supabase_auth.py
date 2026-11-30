@@ -19,6 +19,7 @@ class SupabaseUser(BaseModel):
 
 class SupabaseSession(BaseModel):
     access_token: str = Field(min_length=1, repr=False)
+    refresh_token: str | None = Field(default=None, min_length=1, repr=False)
     user: SupabaseUser
 
 
@@ -26,6 +27,7 @@ class SupabaseRegistration(BaseModel):
     id: UUID | None = None
     user: SupabaseUser | None = None
     access_token: str | None = Field(default=None, min_length=1, repr=False)
+    refresh_token: str | None = Field(default=None, min_length=1, repr=False)
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -55,7 +57,11 @@ class SupabaseAuth:
             json={"email": email, "password": password},
         )
         if registration.access_token and registration.user:
-            return SupabaseSession(access_token=registration.access_token, user=registration.user)
+            return SupabaseSession(
+                access_token=registration.access_token,
+                refresh_token=registration.refresh_token,
+                user=registration.user,
+            )
         if registration.access_token or (registration.id is None and registration.user is None):
             raise HTTPException(502, "The sign-up service returned an invalid response.")
         return None
@@ -69,6 +75,19 @@ class SupabaseAuth:
             params={"grant_type": "password"},
             json={"email": email, "password": password},
         )
+
+    async def refresh_session(self, refresh_token: str) -> SupabaseSession:
+        session = await self._request(
+            "POST",
+            "/auth/v1/token",
+            SupabaseSession,
+            rejected_message="Your session expired. Please sign in again.",
+            params={"grant_type": "refresh_token"},
+            json={"refresh_token": refresh_token},
+        )
+        if not session.refresh_token:
+            raise HTTPException(502, "The sign-in service returned an invalid session.")
+        return session
 
     async def get_user(self, token: str) -> SupabaseUser:
         return await self._request(

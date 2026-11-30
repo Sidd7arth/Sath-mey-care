@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import struct
@@ -9,13 +10,19 @@ import wave
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
+from google.oauth2.credentials import Credentials
 
 from caresaar_api.app import create_app
 from caresaar_api.config.settings import Settings
 from caresaar_api.repositories.consultation_repo import BackendStateRepository
+from caresaar_api.schemas.contracts import TranscriptionStatus
 from caresaar_api.services.storage.audio_storage import PrivateAudioStorage
-from caresaar_api.services.transcription.google_stt_adapter import GoogleSttAdapter
+from caresaar_api.services.transcription.google_stt_adapter import (
+    GoogleSttAdapter,
+    TranscriptionInput,
+)
 
 
 def _build_wav_bytes(duration_seconds: float = 0.5, sample_rate: int = 16000) -> bytes:
@@ -49,6 +56,40 @@ def _make_app(
     )
     app = create_app(settings=settings, repo=repo, audio_storage=storage, stt_provider=stt)
     return TestClient(app), storage
+
+
+def test_stt_uses_the_local_credentials_quota_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adc_path = tmp_path / "application_default_credentials.json"
+    adc_path.write_text(json.dumps({
+        "type": "authorized_user",
+        "client_id": "synthetic-id",
+        "client_secret": "synthetic-secret",
+        "refresh_token": "synthetic-refresh-token",
+        "quota_project_id": "test-quota-project",
+    }))
+
+    def refresh(credentials: Credentials, _request: object) -> None:
+        credentials.token = "synthetic-access-token"
+
+    def recognize(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer synthetic-access-token"
+        assert request.headers["x-goog-user-project"] == "test-quota-project"
+        return httpx.Response(403, json={"error": {"status": "PERMISSION_DENIED"}})
+
+    monkeypatch.setattr(Credentials, "refresh", refresh)
+    adapter = GoogleSttAdapter(
+        settings=Settings(
+            google_cloud_project_id="test-quota-project",
+            google_application_credentials=str(adc_path),
+        ),
+        transport=httpx.MockTransport(recognize),
+    )
+    result = asyncio.run(adapter.transcribe(TranscriptionInput(_build_wav_bytes(), "LINEAR16", 16000)))
+    assert result.status == TranscriptionStatus.UNAVAILABLE
+    assert result.error_code == "stt_access_denied"
+    assert result.transcript_text is None
 
 
 def test_consultation_upload_stt_and_edit_happy_path(tmp_path: Path) -> None:
@@ -117,6 +158,12 @@ def test_consultation_upload_stt_and_edit_happy_path(tmp_path: Path) -> None:
     get_resp = client.get(f"/api/v1/consultations/{consult_id}/transcript", headers=headers)
     assert get_resp.status_code == 200
     assert "tablet" in get_resp.json()["transcript_text"]
+    assert get_resp.json()["original_transcript_text"] == stt_resp.json()["transcript_text"]
+
+    repeated = client.post(f"/api/v1/consultations/{consult_id}/transcribe", headers=headers)
+    assert repeated.status_code == 409
+    saved = client.get(f"/api/v1/consultations/{consult_id}/transcript", headers=headers)
+    assert saved.json() == get_resp.json()
 
 
 def test_authorization_blocks_other_user_access(tmp_path: Path) -> None:
@@ -137,6 +184,38 @@ def test_authorization_blocks_other_user_access(tmp_path: Path) -> None:
         json={"patient_id": patient_id, "language_hint": "en-IN"},
     )
     assert forbidden_consult.status_code == 403
+
+
+def test_transcript_history_pages_completed_consultations_for_the_authorized_patient(tmp_path: Path) -> None:
+    client, _ = _make_app(tmp_path, token_override=None)
+    owner = {"Authorization": "Bearer dev:history-owner"}
+    stranger = {"Authorization": "Bearer dev:history-stranger"}
+    patient = client.post("/api/v1/patients", headers=owner, json={"display_name": "Synthetic"})
+    patient.raise_for_status()
+    patient_id = patient.json()["id"]
+
+    ids = []
+    for day in (1, 2, 3):
+        consultation = client.post("/api/v1/consultations", headers=owner, json={
+            "patient_id": patient_id, "recorded_at": f"2026-11-0{day}T12:00:00Z",
+        })
+        consultation.raise_for_status()
+        ids.append(consultation.json()["id"])
+        if day < 3:
+            client.patch(f"/api/v1/consultations/{ids[-1]}/transcript", headers=owner, json={
+                "transcript_text": "Synthetic transcript",
+            }).raise_for_status()
+
+    route = f"/api/v1/patients/{patient_id}/transcripts"
+    first = client.get(route, headers=owner, params={"limit": 1})
+    first.raise_for_status()
+    assert first.headers["cache-control"] == "private, no-store"
+    assert first.json()["items"] == [{"consultation_id": ids[1], "recorded_at": "2026-11-02T12:00:00Z"}]
+    assert first.json()["next_offset"] == 1
+    second = client.get(route, headers=owner, params={"limit": 1, "offset": 1}).json()
+    assert second["items"][0]["consultation_id"] == ids[0]
+    assert second["next_offset"] is None
+    assert client.get(route, headers=stranger).status_code == 403
 
 
 def test_upload_validation_rejects_bad_audio(tmp_path: Path) -> None:
