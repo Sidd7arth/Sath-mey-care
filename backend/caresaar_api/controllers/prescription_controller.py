@@ -130,20 +130,22 @@ class PrescriptionController:
                 language_hint=consult.detected_language or consult.language_hint,
             )
         except LlmProviderError as exc:
-            if exc.code in ("llm_unconfigured", "llm_network_error", "llm_rate_limited"):
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=exc.message,
-                ) from exc
-            if exc.code == "llm_timeout":
-                raise HTTPException(
-                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                    detail=exc.message,
-                ) from exc
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=exc.message,
-            ) from exc
+            logger.warning("Medicine extraction failed", extra={
+                "reason": exc.code,
+                "upstream_status": exc.upstream_status,
+                "exception_type": type(exc.__cause__).__name__ if exc.__cause__ else None,
+            })
+            http_status = {
+                "llm_unconfigured": status.HTTP_503_SERVICE_UNAVAILABLE,
+                "llm_network_error": status.HTTP_502_BAD_GATEWAY,
+                "llm_provider_error": status.HTTP_502_BAD_GATEWAY,
+                "llm_access_denied": status.HTTP_502_BAD_GATEWAY,
+                "llm_model_unavailable": status.HTTP_502_BAD_GATEWAY,
+                "llm_rate_limited": status.HTTP_429_TOO_MANY_REQUESTS,
+                "llm_upstream_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
+                "llm_timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+            }.get(exc.code, status.HTTP_422_UNPROCESSABLE_CONTENT)
+            raise HTTPException(status_code=http_status, detail=exc.message) from exc
 
         saved = self._repo.save_extraction_candidates(
             consultation_id=consultation_id,

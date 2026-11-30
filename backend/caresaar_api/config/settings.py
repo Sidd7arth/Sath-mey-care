@@ -72,7 +72,7 @@ class Settings:
 
     llm_provider: str = "gemini"
     llm_api_key: str = field(default="", repr=False)
-    llm_model: str = "gemini-3-flash-preview"
+    llm_model: str = ""
 
     whatsapp_access_token: str = field(default="", repr=False)
     whatsapp_phone_number_id: str = ""
@@ -182,7 +182,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         google_tts_language_code=_clean_env("GOOGLE_TTS_LANGUAGE_CODE", "hi-IN"),
         llm_provider=_clean_env("LLM_PROVIDER", "gemini"),
         llm_api_key=_clean_env("LLM_API_KEY"),
-        llm_model=_clean_env("LLM_MODEL", "gemini-3-flash-preview"),
+        llm_model=_clean_env("LLM_MODEL"),
         whatsapp_access_token=_clean_env("WHATSAPP_ACCESS_TOKEN"),
         whatsapp_phone_number_id=_clean_env("WHATSAPP_PHONE_NUMBER_ID"),
         whatsapp_api_version=_clean_env("WHATSAPP_API_VERSION", "v21.0"),

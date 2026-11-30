@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from caresaar_api.config.settings import Settings
 from caresaar_api.schemas.contracts import ExtractionPayload
@@ -51,10 +52,11 @@ class LanguageModelProvider(Protocol):
 class LlmProviderError(RuntimeError):
     """Safe error raised when an LLM provider is unconfigured, times out, or rejects input."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, upstream_status: int | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.upstream_status = upstream_status
 
 
 class GeminiLlmAdapter:
@@ -73,44 +75,67 @@ class GeminiLlmAdapter:
     def is_configured(self) -> bool:
         return bool(self._settings.llm_api_key or self._client is not None)
 
-    def _get_client(self) -> genai.Client:
-        if self._client is not None:
-            return self._client
-        if not self._settings.llm_api_key:
-            raise LlmProviderError("llm_unconfigured", "LLM API key is not configured.")
-        return genai.Client(api_key=self._settings.llm_api_key)
-
     async def extract(self, data: ExtractionInput) -> RawExtractionResult:
         if not self.is_configured():
             raise LlmProviderError("llm_unconfigured", "LLM API key is not configured.")
-        client = self._get_client()
-        model_name = self._settings.llm_model or "gemini-3-flash-preview"
+        model_name = self._settings.llm_model or "gemini-3.5-flash-lite"
         prompt = (
             f"Language hint: {data.language_hint}\n"
             f"Transcript:\n{data.transcript_text}"
         )
         try:
-            response = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=EXTRACTION_SYSTEM_PROMPT,
-                        temperature=0.0,
-                        response_mime_type="application/json",
-                        response_json_schema=clean_schema_for_gemini(
-                            ExtractionPayload.model_json_schema()
-                        ),
-                    ),
-                ),
-                timeout=self._timeout,
+            config = types.GenerateContentConfig(
+                system_instruction=EXTRACTION_SYSTEM_PROMPT,
+                temperature=0.0,
+                response_mime_type="application/json",
+                response_json_schema=clean_schema_for_gemini(ExtractionPayload.model_json_schema()),
             )
-        except TimeoutError as exc:
-            raise LlmProviderError("llm_timeout", "Extraction request timed out.") from exc
+            async with AsyncExitStack() as stack, asyncio.timeout(self._timeout):
+                if self._client is None:
+                    client = stack.enter_context(genai.Client(api_key=self._settings.llm_api_key))
+                    api = await stack.enter_async_context(client.aio)
+                else:
+                    api = self._client.aio
+                for attempt in range(2):
+                    try:
+                        response = await api.models.generate_content(
+                            model=model_name, contents=prompt, config=config,
+                        )
+                        break
+                    except errors.APIError as exc:
+                        # Gemini explicitly declined the request. No candidates have been saved.
+                        if attempt or exc.code != 503:
+                            raise
+                        await asyncio.sleep(1)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise LlmProviderError("llm_timeout", "Medicine review timed out. Try again.") from exc
+        except errors.APIError as exc:
+            if exc.code == 429:
+                code = "llm_rate_limited"
+                message = "Gemini's request limit was reached. Try again later."
+            elif exc.code in (401, 403):
+                code = "llm_access_denied"
+                message = "Gemini denied Caresaar access. Ask the app team to check its API key."
+            elif exc.code == 404:
+                code = "llm_model_unavailable"
+                message = "Caresaar's Gemini model is unavailable. Ask the app team to check it."
+            elif exc.code in (408, 504):
+                code, message = "llm_timeout", "Medicine review timed out. Try again."
+            elif exc.code >= 500:
+                code = "llm_upstream_unavailable"
+                message = "Gemini is temporarily unavailable. Try medicine review again later."
+            else:
+                code = "llm_provider_error"
+                message = "Gemini rejected the review request. Ask the app team to check it."
+            raise LlmProviderError(code, message, upstream_status=exc.code) from exc
+        except (httpx.RequestError, OSError) as exc:
+            raise LlmProviderError(
+                "llm_network_error", "Caresaar could not reach Gemini. Try again later."
+            ) from exc
         except Exception as exc:
             raise LlmProviderError(
                 "llm_provider_error",
-                "Configured LLM provider could not complete extraction.",
+                "Caresaar could not read a review from Gemini. Try again or contact the app team.",
             ) from exc
 
         text = getattr(response, "text", None) or ""
