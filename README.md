@@ -2,6 +2,22 @@
 
 India-first care companion that turns an explicitly recorded doctor visit into a reviewed medicine routine. The client reminds the patient with a visual card and a spoken announcement, stores acknowledgement locally in SQLite, and asks the backend to WhatsApp one family caregiver when a reminder stays unacknowledged. Cloud services handle transcription, extraction, medicine lookup, speech synthesis, and WhatsApp. Already-approved reminders run from local data without a network connection at reminder time.
 
+## Run the hackathon submission
+
+From the root of a fresh clone, run this command with Docker Compose 2.24 or newer.
+
+```sh
+docker compose up --build
+```
+
+Open **[http://localhost:3000](http://localhost:3000)**. The first build downloads the Python base image and backend dependencies. The app starts without a `.env` file, Android SDK, account, or API keys.
+
+On **Your care routine**, switch between English and हिन्दी. Select **Everyone agrees to be recorded**, start a short consultation, stop it, and play it back. You can also type notes, choose **Review transcript**, and edit them. The browser keeps both the clip and text in this tab until you discard them, refresh, or leave. Microphone access requires localhost or HTTPS and browser permission. Switching away during recording discards the unfinished clip.
+
+The Android app handles Google transcription, medicine extraction and approval, phone alarms, and caregiver alerts. These use the backend settings in [.env.example](.env.example) as applicable. The browser displays the speech configuration status and never uploads its drafts. The same port serves the FastAPI backend at [/health](http://localhost:3000/health). Run `docker compose down` to stop. Backend state lives in the Docker volume `care-data`.
+
+The [project history](https://github.com/Sidd7arth/Sath-mey-care/commits/main/) includes the consultation recorder, transcript history, medicine review, reminder scheduling, and caregiver escalation. To inspect the product changes since the initial MVP, run `git diff --stat b4b8509 HEAD -- backend/caresaar_api client/caresaar client/android-alarm`.
+
 ## Canonical instructions
 
 - [AGENTS.md](AGENTS.md) — locked product decisions and engineering rules

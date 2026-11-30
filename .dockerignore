@@ -1,0 +1,8 @@
+# Only product source and the browser UI can enter the image build context.
+**
+!backend/pyproject.toml
+!backend/caresaar_api/**/*.py
+!client/caresaar/**/*.py
+!client/caresaar/feature/home/web_home.html
+!client/caresaar/feature/home/web_assets/home.css
+!client/caresaar/feature/home/web_assets/consultation.js

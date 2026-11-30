@@ -30,6 +30,9 @@ dev = [
 where = ["."]
 include = ["caresaar*"]
 
+[tool.setuptools.package-data]
+"caresaar.feature.home" = ["web_home.html", "web_assets/*.css", "web_assets/*.js"]
+
 [tool.flet]
 product = "Caresaar"
 bundle_id = "org.caresaar.companion"

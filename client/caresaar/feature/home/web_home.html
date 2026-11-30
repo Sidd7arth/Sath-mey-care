@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="$lang">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$app_title</title>
+  <link rel="stylesheet" href="/ui/home.css">
+  <script defer src="/ui/consultation.js"></script>
+</head>
+<body data-catalogs="$catalogs" data-clip-limit="$clip_limit">
+  <header>
+    <div class="bar">
+      <strong class="brand" data-label="app_name">$app_name</strong>
+      <a id="language" class="secondary" lang="$other_lang" href="/?lang=$other_lang">$other_language</a>
+    </div>
+  </header>
+  <main>
+    <h1 data-label="care_routine">$care_routine</h1>
+    <p class="intro" data-label="tab_privacy">$tab_privacy</p>
+    <noscript>Enable JavaScript to record and review notes. रिकॉर्डिंग और नोट्स देखने के लिए JavaScript चालू करें।</noscript>
+    <div class="workspace">
+      <section aria-labelledby="record-heading">
+        <h2 id="record-heading" data-label="nav_recording">$nav_recording</h2>
+        <p data-label="recording_limit">$recording_limit</p>
+        <label class="consent"><input type="checkbox" id="consent" autocomplete="off">
+          <span data-label="confirm_recording_consent">$confirm_recording_consent</span></label>
+        <div class="actions">
+          <button id="start" disabled data-label="start_recording">$start_recording</button>
+          <button id="stop" hidden data-label="stop_recording">$stop_recording</button>
+          <button id="cancel" class="secondary" hidden data-label="cancel">$cancel</button>
+        </div>
+        <p id="record-status" role="status"></p>
+        <span id="elapsed" role="timer" hidden></span>
+        <div id="clip" hidden>
+          <label for="audio" data-label="clip_ready">$clip_ready</label>
+          <audio id="audio" controls></audio>
+          <button id="discard" class="secondary" data-label="discard_recording">$discard_recording</button>
+        </div>
+      </section>
+      <section aria-labelledby="transcript-heading">
+        <h2 id="transcript-heading" data-label="manual_transcript">$manual_transcript</h2>
+        <p data-label="speech_status">$speech_status</p>
+        <div id="editor">
+          <label for="notes" data-label="notes_label">$notes_label</label>
+          <textarea id="notes" rows="4" maxlength="20000" autocomplete="off" spellcheck="false"></textarea>
+          <button id="review" disabled data-label="review_notes">$review_notes</button>
+        </div>
+        <div id="reviewed" hidden>
+          <h3 id="review-title" tabindex="-1" data-label="reviewed_label">$reviewed_label</h3>
+          <p id="transcript"></p>
+          <div class="actions">
+            <button id="edit" data-label="edit_notes">$edit_notes</button>
+            <button id="clear" class="secondary" data-label="clear_notes">$clear_notes</button>
+          </div>
+        </div>
+      </section>
+    </div>
+    <aside>
+      <h2 data-label="medicine_schedules">$medicine_schedules</h2>
+      <p data-label="phone_schedules">$phone_schedules</p>
+    </aside>
+  </main>
+</body>
+</html>
