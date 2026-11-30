@@ -70,6 +70,11 @@ class SignInRequest(StrictModel):
 class SignInResponse(StrictModel):
     user_id: UUID
     access_token: str = Field(repr=False)
+    refresh_token: str | None = Field(default=None, repr=False)
+
+
+class SessionRefreshRequest(StrictModel):
+    refresh_token: SecretStr = Field(min_length=1, max_length=4096)
 
 
 @router.post("/sign-in", response_model=SignInResponse)
@@ -85,7 +90,9 @@ async def sign_in(
     _limiter.check(request.client.host if request.client else "unknown")
     session = await auth.sign_in(email=body.email.strip(), password=body.password.get_secret_value())
     response.headers["Cache-Control"] = "no-store"
-    return SignInResponse(user_id=session.user.id, access_token=session.access_token)
+    return SignInResponse(
+        user_id=session.user.id, access_token=session.access_token, refresh_token=session.refresh_token
+    )
 
 
 @router.post("/sign-up", response_model=SignInResponse | None)
@@ -103,4 +110,24 @@ async def sign_up(
     response.headers["Cache-Control"] = "no-store"
     if session is None:
         return None
-    return SignInResponse(user_id=session.user.id, access_token=session.access_token)
+    return SignInResponse(
+        user_id=session.user.id, access_token=session.access_token, refresh_token=session.refresh_token
+    )
+
+
+@router.post("/refresh", response_model=SignInResponse)
+async def refresh_session(
+    body: SessionRefreshRequest,
+    request: Request,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_settings)],
+    auth: Annotated[SupabaseAuth, Depends(get_supabase_auth)],
+) -> SignInResponse:
+    if settings.auth_mode != "supabase":
+        raise HTTPException(503, "Sign-in is not configured on this server.")
+    _limiter.check(f"refresh:{request.client.host if request.client else 'unknown'}")
+    session = await auth.refresh_session(body.refresh_token.get_secret_value())
+    response.headers["Cache-Control"] = "no-store"
+    return SignInResponse(
+        user_id=session.user.id, access_token=session.access_token, refresh_token=session.refresh_token
+    )

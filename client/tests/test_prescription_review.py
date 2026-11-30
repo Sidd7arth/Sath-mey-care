@@ -134,6 +134,7 @@ def test_review_presenter_blocks_incomplete_or_unaccepted_confirmation() -> None
             start_date="2026-11-30",
             end_date="2026-12-01",
         )
+        assert presenter.state.error_key is None and not confirm_called
         res = presenter.confirm_and_activate(confirmed_by="Ananya")
         assert res is not None
         assert confirm_called is True
@@ -226,22 +227,59 @@ def test_android_review_passes_saved_ids_after_explicit_approval(
         text = {control.value for control in walk(first) if isinstance(control, ft.Text)}
         assert HI["lookup_not_configured"] in text
         assert HI["no_image"] in text
-        for control in walk(first):
-            if isinstance(control, ft.TextField) and control.label == HI["dose_instruction"]:
-                control.value = "1 tablet"
-            if isinstance(control, ft.Dropdown) and control.label == HI["frequency"]:
-                control.value = "once_daily"
+        fields = {control.label: control for control in walk(first) if isinstance(control, ft.TextField)}
+        dropdowns = {control.label: control for control in walk(first) if isinstance(control, ft.Dropdown)}
+        dose, times = fields[HI["dose_instruction"]], fields[HI["times"]]
+        frequency, food = dropdowns[HI["frequency"]], dropdowns[HI["food_instruction"]]
+        await click(first, "include")
+        assert dose.error == HI["required_field"] and frequency.error_text
+        assert fields[HI["strength"]].error is None and food.error_text is None
+        dose.value = "1 tablet"
+        assert dose.on_change is not None
+        await dose.on_change(ft.Event(control=dose, name="change"))
+        assert dose.error is None and times.error is not None
+        assert food.on_select is not None
+        food.value = None
+        await food.on_select(ft.Event(control=food, name="select"))
+        assert food.error_text == HI["select_food"]
+        food.value = "after_food"
+        await food.on_select(ft.Event(control=food, name="select"))
+        assert food.error_text is None
+        frequency.value = "twice_daily"
+        assert frequency.on_select is not None
+        await frequency.on_select(ft.Event(control=frequency, name="select"))
+        assert frequency.error_text is None
         await click(first, "add_time")
         time_picker = dialogs.pop()
         assert isinstance(time_picker, ft.TimePicker) and time_picker.on_change is not None
         time_picker.value = time(9)
         await time_picker.on_change()  # type: ignore[call-arg]
+        assert times.error == HI["time_count"].format(count=2)
+        frequency.value = "once_daily"
+        await frequency.on_select(ft.Event(control=frequency, name="select"))
+        assert times.error is None
+        assert times.on_change is not None
+        for entered, expected in (("9:00", "invalid_time"), ("09:00, 09:00", "duplicate_times")):
+            times.value = entered
+            await times.on_change(ft.Event(control=times, name="change"))
+            assert times.error == HI[expected]
+        times.value = "09:00"
+        await times.on_change(ft.Event(control=times, name="change"))
+        assert times.error is None
         await click(first, "pick_start_date")
         date_picker = dialogs.pop()
         assert isinstance(date_picker, ft.DatePicker) and date_picker.on_change is not None
         date_picker.value = date(2026, 11, 30)
         await date_picker.on_change()  # type: ignore[call-arg]
+        start, end = fields[HI["start_date"]], fields[HI["end_date"]]
+        assert start.error is None and end.error == HI["required_field"]
+        assert end.on_change is not None
+        for entered, expected in (("2026-02-31", "invalid_date"), ("2026-11-29", "end_before_start")):
+            end.value = entered
+            await end.on_change(ft.Event(control=end, name="change"))
+            assert end.error == HI[expected]
         await click(first, "use_duration")
+        assert end.error is None and not approved_ids
         await click(first, "include")
         assert any(isinstance(control, ft.Text) and control.visible and control.value == (
             "1 tablet • 09:00\n2026-11-30 से 2026-12-01 तक"
@@ -251,6 +289,8 @@ def test_android_review_passes_saved_ids_after_explicit_approval(
         assert not approved_ids
 
         await click(second, "reject")
+        assert review.state.error_key is None
+        assert not any(isinstance(c, ft.Text) and c.value == HI["decide_each"] for c in walk(view.control))
         await click(form, "approve")
         assert calls[-1] == "/api/v1/prescriptions/rx-1/confirm"
         assert approved_ids == [("sched-1",)]

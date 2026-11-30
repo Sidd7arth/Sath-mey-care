@@ -16,12 +16,14 @@ from caresaar.core.network.api_client import CaresaarApiClient, RemotePatient, R
 from caresaar.core.time.clock import DEFAULT_TIMEZONE
 from caresaar.data.local.database import LocalDatabase
 from caresaar.domain.model.models import PatientProfile
+from caresaar.feature.caregiver.presenter import format_honest_notification_status
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
+from caresaar.scheduling.worker.sync_worker import ReminderSyncWorker
 
 
-def load_backend_origin() -> str | None:
+def load_backend_origin(raw_url: str | None = None) -> str | None:
     """Read the public HTTPS origin supplied by the runtime or the Android build."""
-    raw_url = os.getenv("CARESAAR_API_BASE_URL")
+    raw_url = raw_url or os.getenv("CARESAAR_API_BASE_URL")
     assets_dir = os.getenv("FLET_ASSETS_DIR")
     if not raw_url and assets_dir:
         try:
@@ -46,17 +48,33 @@ def load_backend_origin() -> str | None:
 
 
 class PatientSetupPresenter:
-    """Tracks the signed-in session in memory and owns the patient ID handoff."""
+    """Manages the active session and profile for the signed-in account."""
 
     def __init__(self, api: CaresaarApiClient, app_data: Path) -> None:
         self._api = api
         backend_key = sha256(api.base_url.encode("utf-8")).hexdigest()
         self._account_root = app_data / "accounts" / backend_key
         self._user_id: UUID | None = None
+        self._refresh_token: str | None = None
 
     @property
     def signed_in(self) -> bool:
         return self._user_id is not None
+
+    @property
+    def user_id(self) -> UUID | None:
+        return self._user_id
+
+    @property
+    def refresh_token(self) -> str | None:
+        return self._refresh_token
+
+    @property
+    def account_data_dir(self) -> Path | None:
+        """App-private directory shared by this account's Android features."""
+        if self._user_id is None:
+            return None
+        return self._account_root / str(self._user_id)
 
     def sign_in(self, email: str, password: str) -> HomeSummary | None:
         return self._open_session(self._api.sign_in(email.strip(), password))
@@ -65,16 +83,27 @@ class PatientSetupPresenter:
         session = self._api.sign_up(email.strip(), password)
         return self._open_session(session) if session is not None else None
 
-    def _open_session(self, session: RemoteSession) -> HomeSummary | None:
+    def restore_session(self, refresh_token: str) -> None:
+        self._activate_session(self._api.refresh_session(refresh_token))
+
+    def load_primary_profile(self) -> HomeSummary | None:
+        if self._user_id is None:
+            raise ClientError(ErrorKind.UNAUTHORIZED, "Sign in to load your profile.")
+        patient = self._api.get_primary_patient()
+        return self._save_profile(self._user_id, patient) if patient else None
+
+    def _activate_session(self, session: RemoteSession) -> None:
         self._api.set_bearer_token(session.access_token)
+        self._user_id = session.user_id
+        self._refresh_token = session.refresh_token
+
+    def _open_session(self, session: RemoteSession) -> HomeSummary | None:
+        self._activate_session(session)
         try:
-            remote_patient = self._api.get_primary_patient()
-            summary = self._save_profile(session.user_id, remote_patient) if remote_patient else None
+            return self.load_primary_profile()
         except ClientError:
             self.sign_out()
             raise
-        self._user_id = session.user_id
-        return summary
 
     def set_up_profile(self, display_name: str, language: str) -> HomeSummary:
         if self._user_id is None:
@@ -84,14 +113,39 @@ class PatientSetupPresenter:
         )
         return self._save_profile(self._user_id, remote_patient)
 
+    def sync_caregiver_alerts(self) -> str:
+        if self._user_id is None:
+            raise ClientError(ErrorKind.UNAUTHORIZED, "Sign in to check caregiver alerts.")
+        path = self._account_root / str(self._user_id) / "caresaar_local.db"
+        with closing(LocalDatabase(path)) as db:
+            patient = db.get_primary_patient()
+            if patient is None:
+                return "Save a patient profile before checking caregiver alerts."
+            worker = ReminderSyncWorker(db, self._api)
+            worker.evaluate_overdue_events(patient.id)
+            if worker.sync_pending().failed:
+                return "Reminder sync unavailable. Check the connection and try again."
+            attempts = self._api.list_notifications(patient.id)
+            return (format_honest_notification_status(attempts[-1]) if attempts
+                    else "No caregiver alert has been submitted.")
+
     def sign_out(self) -> None:
         self._api.set_bearer_token(None)
         self._user_id = None
+        self._refresh_token = None
 
     def open_local_database(self) -> LocalDatabase:
         if self._user_id is None:
             raise ClientError(ErrorKind.UNAUTHORIZED, "Sign in to open the patient profile.")
         return self._open_database(self._user_id)
+
+    def load_cached_profile(self, user_id: UUID) -> tuple[Path, HomeSummary] | None:
+        path = self._account_root / str(user_id) / "caresaar_local.db"
+        if not path.is_file():
+            return None
+        with closing(LocalDatabase(path)) as db:
+            summary = HomePresenter(db).load_summary()
+        return (path, summary) if summary.patient is not None else None
 
     def _open_database(self, user_id: UUID) -> LocalDatabase:
         return LocalDatabase(self._account_root / str(user_id) / "caresaar_local.db")

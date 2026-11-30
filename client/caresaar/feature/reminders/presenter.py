@@ -49,9 +49,22 @@ class ReminderExperiencePresenter:
         details = " ".join(
             p for p in (display.medicine_name, display.strength, display.formulation) if p
         )
-        if language == "hi":
-            return f"कृपया {details} लें।"
-        return f"Please take {details}."
+        time = display.scheduled_local_time[11:16]
+        introduction = (
+            f"{time} की याद दिलाई जा रही है।"
+            if language.startswith("hi")
+            else f"Reminder scheduled for {time}."
+        )
+        return " ".join(
+            part
+            for part in (
+                introduction,
+                f"{details}.",
+                display.dose_instruction,
+                display.food_instruction,
+            )
+            if part
+        )
 
     def open_due_reminder(
         self,
@@ -111,8 +124,9 @@ class ReminderExperiencePresenter:
         return card
 
     def mark_medicine_taken(self, event_id: str, at_utc: datetime | None = None) -> ReminderEvent:
+        result = self._db.acknowledge_reminder_atomic(event_id, acknowledged_at=at_utc)
         self._audio.release()
-        return self._db.acknowledge_reminder_atomic(event_id, acknowledged_at=at_utc)
+        return result
 
     def snooze(
         self,
@@ -120,10 +134,11 @@ class ReminderExperiencePresenter:
         minutes: int = 15,
         now_utc: datetime | None = None,
     ) -> ReminderEvent:
-        self._audio.release()
         ts = now_utc or utc_now()
-        return self._db.snooze_reminder_atomic(
+        result = self._db.snooze_reminder_atomic(
             event_id=event_id,
             snooze_until_utc=ts + timedelta(minutes=minutes),
             now_utc=ts,
         )
+        self._audio.release()
+        return result

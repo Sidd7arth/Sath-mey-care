@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from google import genai
+from google.genai import errors
 
 from caresaar_api.app import create_app
 from caresaar_api.config.settings import Settings
@@ -16,6 +19,7 @@ from caresaar_api.schemas.contracts import ExtractionPayload
 from caresaar_api.services.extraction.extraction_schema import validate_extraction_output
 from caresaar_api.services.extraction.llm_adapter import (
     ExtractionInput,
+    GeminiLlmAdapter,
     LanguageModelProvider,
     LlmProviderError,
     OpenAICompatibleLlmAdapter,
@@ -262,3 +266,56 @@ async def test_openai_compatible_adapter_parses_response() -> None:
 def test_clean_schema_for_gemini_strips_additional_properties() -> None:
     cleaned = clean_schema_for_gemini(ExtractionPayload.model_json_schema())
     assert "additionalProperties" not in str(cleaned)
+
+
+@pytest.mark.parametrize(("upstream", "expected", "calls"), [
+    (400, 502, 1), (403, 502, 1), (404, 502, 1), (429, 429, 1), (503, 503, 2), (504, 504, 1),
+])
+def test_gemini_rejections_return_safe_errors_without_schedules(
+    tmp_path: Path, upstream: int, expected: int, calls: int,
+) -> None:
+    sdk = Mock(spec=genai.Client)
+    error = errors.APIError(upstream, {"error": {"message": "private-upstream-detail"}})
+    generate = AsyncMock(side_effect=error)
+    sdk.aio.models.generate_content = generate
+    client, repo = _setup_client(tmp_path, GeminiLlmAdapter(Settings(), client=sdk))
+    headers = {"X-Dev-User-Id": "synthetic-owner"}
+    pid = client.post("/api/v1/patients", headers=headers, json={"display_name": "Test"}).json()["id"]
+    cid = client.post("/api/v1/consultations", headers=headers, json={"patient_id": pid}).json()["id"]
+    path = f"/api/v1/consultations/{cid}"
+    transcript = "Synthetic consultation for review."
+    assert client.patch(path+"/transcript", headers=headers, json={"transcript_text": transcript}).is_success
+
+    result = client.post(path+"/extract", headers=headers)
+    assert result.status_code == expected
+    assert result.json()["diagnostic_id"]
+    assert "private-upstream-detail" not in result.text and transcript not in result.text
+    assert generate.await_count == calls
+    assert not repo.list_active_schedules_for_patient(pid, "synthetic-owner")
+
+
+@pytest.mark.anyio
+async def test_gemini_retries_busy_once_with_the_same_model_and_transcript() -> None:
+    sdk = Mock(spec=genai.Client)
+    generate = AsyncMock(side_effect=[
+        errors.ServerError(503, {"error": {"status": "UNAVAILABLE"}}),
+        Mock(text='{"schema_version":"1.0","language":"en-IN","medications":[]}'),
+    ])
+    sdk.aio.models.generate_content = generate
+    adapter = GeminiLlmAdapter(Settings(), client=sdk)
+    result = await adapter.extract(ExtractionInput("Synthetic consultation."))
+    assert result.model_name == "gemini-3.5-flash-lite"
+    assert result.raw_payload["medications"] == []
+    first, retry = generate.await_args_list
+    assert first == retry
+
+
+@pytest.mark.anyio
+async def test_gemini_retry_obeys_original_deadline() -> None:
+    sdk = Mock(spec=genai.Client)
+    sdk.aio.models.generate_content = AsyncMock(side_effect=errors.ServerError(503, {}))
+    adapter = GeminiLlmAdapter(Settings(), client=sdk, timeout_seconds=0.02)
+    with pytest.raises(LlmProviderError) as caught:
+        await adapter.extract(ExtractionInput("Synthetic consultation."))
+    assert caught.value.code == "llm_timeout"
+    sdk.aio.models.generate_content.assert_awaited_once()

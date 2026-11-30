@@ -9,6 +9,8 @@ description = "Offline-first Python client package for the Caresaar AI Elderly C
 requires-python = ">=3.11"
 dependencies = [
     "flet==1.1.4",
+    "flet-audio-recorder==1.1.4",
+    "flet-secure-storage==1.1.4",
     "pydantic>=2.8.0",
     "httpx>=0.27.0",
     "tzdata>=2024.1",
@@ -31,13 +33,22 @@ include = ["caresaar*"]
 [tool.flet]
 product = "Caresaar"
 bundle_id = "org.caresaar.companion"
-build_number = 3
+build_number = 8
 
 [tool.flet.app]
-exclude = ["tests", "credentials.json", "caresaar.egg-info"]
+exclude = ["tests", "credentials.json", "caresaar.egg-info", "android-alarm"]
+
+[tool.flet.android]
+dependencies = ["caresaar-android-alarm==0.1.0"]
+
+[tool.flet.android.dev_packages]
+caresaar-android-alarm = "android-alarm"
 
 [tool.flet.android.manifest_application]
 allowBackup = false
+
+[tool.flet.android.permission]
+"android.permission.RECORD_AUDIO" = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

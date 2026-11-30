@@ -72,13 +72,14 @@ class Settings:
 
     llm_provider: str = "gemini"
     llm_api_key: str = field(default="", repr=False)
-    llm_model: str = "gemini-3-flash-preview"
+    llm_model: str = ""
 
     whatsapp_access_token: str = field(default="", repr=False)
     whatsapp_phone_number_id: str = ""
     whatsapp_api_version: str = "v21.0"
     whatsapp_template_name: str = ""
     whatsapp_template_language: str = "en"
+    whatsapp_app_secret: str = field(default="", repr=False)
     whatsapp_webhook_verify_token: str = field(default="", repr=False)
 
     medicine_search_provider: str = "DEMO"
@@ -181,12 +182,13 @@ def load_settings(env_file: Path | None = None) -> Settings:
         google_tts_language_code=_clean_env("GOOGLE_TTS_LANGUAGE_CODE", "hi-IN"),
         llm_provider=_clean_env("LLM_PROVIDER", "gemini"),
         llm_api_key=_clean_env("LLM_API_KEY"),
-        llm_model=_clean_env("LLM_MODEL", "gemini-3-flash-preview"),
+        llm_model=_clean_env("LLM_MODEL"),
         whatsapp_access_token=_clean_env("WHATSAPP_ACCESS_TOKEN"),
         whatsapp_phone_number_id=_clean_env("WHATSAPP_PHONE_NUMBER_ID"),
         whatsapp_api_version=_clean_env("WHATSAPP_API_VERSION", "v21.0"),
         whatsapp_template_name=_clean_env("WHATSAPP_TEMPLATE_NAME"),
         whatsapp_template_language=_clean_env("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+        whatsapp_app_secret=_clean_env("WHATSAPP_APP_SECRET"),
         whatsapp_webhook_verify_token=_clean_env("WHATSAPP_WEBHOOK_VERIFY_TOKEN"),
         medicine_search_provider=_clean_env("MEDICINE_SEARCH_PROVIDER", "DEMO"),
         medicine_search_api_key=_clean_env("MEDICINE_SEARCH_API_KEY"),

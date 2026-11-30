@@ -68,7 +68,7 @@ def validate_local_audio(audio_path: Path) -> LocalAudioValidation:
             with wave.open(str(audio_path), "rb") as wf:
                 rate = wf.getframerate()
                 frames = wf.getnframes()
-        except wave.Error as exc:
+        except (EOFError, wave.Error) as exc:
             raise ClientError(kind=ErrorKind.VALIDATION, message="Invalid WAV file.") from exc
         if rate <= 0 or frames <= 0:
             raise ClientError(kind=ErrorKind.VALIDATION, message="WAV file has no audio frames.")

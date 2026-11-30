@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import logging
-from uuid import UUID
+from datetime import UTC
+from uuid import NAMESPACE_URL, UUID, uuid5
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 
@@ -16,6 +18,8 @@ from caresaar_api.repositories.consultation_repo import (
 )
 from caresaar_api.schemas.contracts import ReminderEventSyncRequest, ReminderStatus
 from caresaar_api.schemas.reminders import (
+    DemoApproval,
+    DemoBinding,
     PatientScheduleResponse,
     ReminderEventSyncResponse,
     ReminderEventSyncResponseItem,
@@ -55,11 +59,32 @@ class ReminderController:
         supabase_sync: SupabaseCloudSyncAdapter | None = None,
         tts_service: TtsService | None = None,
         escalation_service: EscalationService | None = None,
+        reminder_demo: bool = False,
     ) -> None:
+        self._reminder_demo = reminder_demo
         self._repo = repo
         self._supabase = supabase_sync
         self._tts = tts_service
         self._escalation = escalation_service
+
+    def bind_demo_approval(self, body: DemoApproval, actor: AuthenticatedActor) -> DemoBinding:
+        namespace = uuid5(body.occurrence_id, body.approved_at.astimezone(UTC).isoformat())
+        if (
+            not self._reminder_demo
+            or actor.auth_mode != "dev_local"
+            or actor.user_id != f"reminder-demo-{namespace}"
+        ):
+            raise HTTPException(403, "The DEMO requires a development backend with local auth.")
+        local = body.scheduled_at.astimezone(ZoneInfo("Asia/Kolkata"))
+        key = f"reminder-demo-schedule:{local:%Y-%m-%dT%H:%M}:v1"
+        if (
+            body.occurrence_id != uuid5(NAMESPACE_URL, f"caresaar:reminder:{key}")
+            or local.second
+            or local.microsecond
+            or body.approved_at >= body.scheduled_at
+        ):
+            raise HTTPException(422, "Invalid approved DEMO occurrence.")
+        return self._repo.bind_demo_approval(namespace, local, body.approved_at, actor.user_id)
 
     def get_patient_schedule(
         self,
@@ -78,7 +103,8 @@ class ReminderController:
         actor: AuthenticatedActor,
     ) -> ReminderEventSyncResponse:
         records = self._repo.sync_reminder_events(body.events, actor.user_id)
-        if self._supabase is not None and self._supabase.is_configured():
+        synthetic = self._reminder_demo and actor.auth_mode == "dev_local" and actor.user_id.startswith("reminder-demo-")
+        if not synthetic and self._supabase is not None and self._supabase.is_configured():
             await self._supabase.upsert_rows(
                 "reminder_events",
                 [
@@ -133,18 +159,43 @@ class ReminderController:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Text-to-Speech service is not initialized.",
             )
-        sched = self._repo.get_schedule_for_actor(schedule_id, actor.user_id)
-        patient = self._repo.assert_patient_access(sched.patient_id, actor.user_id)
-        synthesized = await self._tts.synthesize_for_schedule(
-            patient_name=patient.display_name,
-            medicine_name=sched.name,
-            strength=sched.strength,
-            formulation=sched.formulation,
-            food_instruction=sched.food_instruction,
-            local_time=body.local_time,
-            language=body.language or patient.preferred_language.value,
-            schedule_version=sched.schedule_version,
-        )
+        # The opt-in phone fixture has a legacy non-UUID SQLite ID. Its wire UUID
+        # names only this fixed synthetic phrase on a development backend.
+        if (
+            self._reminder_demo
+            and schedule_id == "2e2a6e67-67bb-48cd-972f-11c11d7b6fb2"
+            and actor.auth_mode == "dev_local"
+            and actor.user_id == "reminder-demo"
+        ):
+            version = 1
+            synthesized = await self._tts.synthesize_for_schedule(
+                patient_name="DEMO",
+                medicine_name="DEMO Medicine",
+                dose_instruction="Practice reminder only. No medicine is needed.",
+                strength=None,
+                formulation=None,
+                food_instruction=None,
+                local_time=body.local_time,
+                language=body.language,
+                schedule_version=version,
+            )
+        else:
+            sched = self._repo.get_schedule_for_actor(schedule_id, actor.user_id)
+            patient = self._repo.assert_patient_access(sched.patient_id, actor.user_id)
+            if not sched.is_active or body.local_time not in sched.local_times:
+                raise HTTPException(409, "The approved schedule or time has changed.")
+            version = sched.schedule_version
+            synthesized = await self._tts.synthesize_for_schedule(
+                patient_name=patient.display_name,
+                medicine_name=sched.name,
+                strength=sched.strength,
+                formulation=sched.formulation,
+                dose_instruction=sched.dose_instruction,
+                food_instruction=sched.food_instruction,
+                local_time=body.local_time,
+                language=body.language,
+                schedule_version=version,
+            )
         asset = synthesized.asset
         audio_b64 = (
             base64.b64encode(asset.audio_bytes).decode("ascii")
@@ -152,8 +203,9 @@ class ReminderController:
             else None
         )
         return ScheduleTtsResponse(
-            schedule_id=UUID(sched.id),
-            schedule_version=sched.schedule_version,
+            schedule_id=UUID(schedule_id),
+            schedule_version=version,
+            local_time=body.local_time,
             phrase_hash=synthesized.phrase_hash,
             announcement_text=synthesized.announcement_text,
             language_code=asset.language_code,

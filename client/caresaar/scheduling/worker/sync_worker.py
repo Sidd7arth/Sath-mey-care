@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from caresaar.core.network.api_client import CaresaarApiClient
 from caresaar.core.time.clock import utc_now
 from caresaar.data.local.database import LocalDatabase
-from caresaar.data.sync.outbox_sync import SyncBatchOutcome, flush_outbox
-from caresaar.domain.model.models import ReminderEvent
+from caresaar.data.sync.outbox_sync import ReminderSyncApi, SyncBatchOutcome, flush_outbox
+from caresaar.domain.model.models import ReminderEvent, ReminderStatus
 from caresaar.scheduling.state.state_machine import (
     EscalationPolicy,
     is_eligible_for_unconfirmed_escalation,
@@ -21,7 +20,7 @@ class ReminderSyncWorker:
     def __init__(
         self,
         db: LocalDatabase,
-        api: CaresaarApiClient,
+        api: ReminderSyncApi | None = None,
         policy: EscalationPolicy | None = None,
     ) -> None:
         self._db = db
@@ -38,8 +37,9 @@ class ReminderSyncWorker:
         escalated: list[ReminderEvent] = []
         for evt in upcoming:
             if is_eligible_for_unconfirmed_escalation(evt, current, self._policy):
-                updated = self._db.mark_unconfirmed_atomic(evt.id, unconfirmed_at=current)
-                escalated.append(updated)
+                updated = self._db.mark_unconfirmed_atomic(evt.id, unconfirmed_at=current, policy=self._policy)
+                if updated.status == ReminderStatus.UNCONFIRMED:
+                    escalated.append(updated)
         return escalated
 
     def snooze_event(
@@ -57,4 +57,6 @@ class ReminderSyncWorker:
         )
 
     def sync_pending(self) -> SyncBatchOutcome:
+        if self._api is None:
+            raise RuntimeError("A backend connection is required for sync.")
         return flush_outbox(self._db, self._api)

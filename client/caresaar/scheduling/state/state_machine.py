@@ -37,7 +37,9 @@ class EscalationPolicy:
     max_retries: int = 2
     snooze_minutes: int = 15
 
-    def escalation_deadline(self, scheduled_at_utc: datetime) -> datetime:
+    def escalation_deadline(self, scheduled_at_utc: datetime, snoozed_until: datetime | None = None) -> datetime:
+        if snoozed_until is not None:
+            return snoozed_until + timedelta(minutes=self.initial_grace_minutes)
         total_minutes = self.initial_grace_minutes + (self.retry_interval_minutes * self.max_retries)
         return scheduled_at_utc + timedelta(minutes=total_minutes)
 
@@ -62,7 +64,4 @@ def is_eligible_for_unconfirmed_escalation(
         ReminderStatus.UNCONFIRMED,
     ):
         return False
-    anchor = event.snoozed_until_utc or event.scheduled_at_utc
-    if event.snoozed_until_utc is not None:
-        return now_utc >= anchor + timedelta(minutes=policy.initial_grace_minutes)
-    return now_utc >= policy.escalation_deadline(event.scheduled_at_utc)
+    return now_utc >= policy.escalation_deadline(event.scheduled_at_utc, event.snoozed_until_utc)

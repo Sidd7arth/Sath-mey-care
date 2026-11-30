@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -21,7 +21,11 @@ from caresaar.domain.model.models import (
     ReminderEvent,
     ReminderStatus,
 )
-from caresaar.scheduling.state.state_machine import validate_transition
+from caresaar.scheduling.state.state_machine import (
+    EscalationPolicy,
+    is_eligible_for_unconfirmed_escalation,
+    validate_transition,
+)
 
 _SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -111,6 +115,12 @@ CREATE TABLE IF NOT EXISTS sync_outbox (
     last_error TEXT,
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reminder_presentations (
+    event_id TEXT NOT NULL REFERENCES reminder_events(id) ON DELETE CASCADE,
+    due_at_utc TEXT NOT NULL,
+    PRIMARY KEY (event_id, due_at_utc)
 );
 
 CREATE TABLE IF NOT EXISTS sync_metadata (
@@ -344,8 +354,9 @@ class LocalDatabase:
         acknowledged_at: datetime | None = None,
     ) -> ReminderEvent:
         """Persist acknowledgement locally and append an outbox operation in one transaction."""
-        ack_time = acknowledged_at or utc_now()
+        ack_time = (acknowledged_at or utc_now()).astimezone(UTC)
         with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM reminder_events WHERE id = ?",
                 (event_id,),
@@ -396,8 +407,10 @@ class LocalDatabase:
         now_utc: datetime | None = None,
     ) -> ReminderEvent:
         """Record snooze state locally and enqueue outbox sync in one transaction."""
-        ts = now_utc or utc_now()
+        ts = (now_utc or utc_now()).astimezone(UTC)
+        snooze_until_utc = snooze_until_utc.astimezone(UTC)
         with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM reminder_events WHERE id = ?",
                 (event_id,),
@@ -405,6 +418,11 @@ class LocalDatabase:
             if row is None:
                 raise KeyError(f"Reminder event not found: {event_id}")
             current_status = ReminderStatus(row["status"])
+            prior_snooze = _iso_to_dt(row["snoozed_until_utc"])
+            if current_status == ReminderStatus.SNOOZED and prior_snooze and ts < prior_snooze:
+                return self._row_to_reminder(row)
+            if snooze_until_utc <= ts:
+                raise ValueError("Snooze time must be in the future.")
             validate_transition(current_status, ReminderStatus.SNOOZED)
 
             self._conn.execute(
@@ -442,10 +460,12 @@ class LocalDatabase:
         self,
         event_id: str,
         unconfirmed_at: datetime | None = None,
+        policy: EscalationPolicy | None = None,
     ) -> ReminderEvent:
         """Transition overdue unacknowledged event to UNCONFIRMED and queue caregiver escalation."""
         ts = unconfirmed_at or utc_now()
         with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM reminder_events WHERE id = ?",
                 (event_id,),
@@ -453,8 +473,9 @@ class LocalDatabase:
             if row is None:
                 raise KeyError(f"Reminder event not found: {event_id}")
             current_status = ReminderStatus(row["status"])
-            if current_status == ReminderStatus.UNCONFIRMED:
-                return self._row_to_reminder(row)
+            current = self._row_to_reminder(row)
+            if not is_eligible_for_unconfirmed_escalation(current, ts, policy or EscalationPolicy()):
+                return current
             validate_transition(current_status, ReminderStatus.UNCONFIRMED)
 
             self._conn.execute(
@@ -553,13 +574,29 @@ class LocalDatabase:
         ).fetchall()
         return [self._row_to_reminder(r) for r in rows]
 
+    def claim_announcement(self, event: ReminderEvent) -> bool:
+        due = (event.snoozed_until_utc or event.scheduled_at_utc).isoformat()
+        with self._conn:
+            result = self._conn.execute(
+                """INSERT OR IGNORE INTO reminder_presentations (event_id, due_at_utc)
+                   SELECT id, COALESCE(snoozed_until_utc, scheduled_at_utc)
+                   FROM reminder_events WHERE id = ? AND status IN ('PENDING', 'SNOOZED')
+                   AND COALESCE(snoozed_until_utc, scheduled_at_utc) = ?""",
+                (event.id, due),
+            )
+            return result.rowcount == 1
+
+    def get_reminder_event(self, event_id: str) -> ReminderEvent | None:
+        row = self._conn.execute("SELECT * FROM reminder_events WHERE id = ?", (event_id,)).fetchone()
+        return self._row_to_reminder(row) if row is not None else None
+
     def get_reminder_payload(self, event_id: str) -> dict[str, Any] | None:
         """Load offline reminder display & audio metadata from local SQLite without network calls."""
         row = self._conn.execute(
             """
             SELECT re.*, m.name AS med_name, m.strength, m.formulation,
                    m.dose_instruction, m.image_path, m.image_match_status,
-                   ms.food_instruction, ms.schedule_version
+                   ms.food_instruction, ms.schedule_version, ms.is_active
             FROM reminder_events re
             JOIN medication_schedules ms ON ms.id = re.schedule_id
             JOIN confirmed_medications m ON m.id = ms.medication_id
@@ -684,7 +721,7 @@ class LocalDatabase:
 
     def list_pending_outbox(self) -> list[OutboxOperation]:
         rows = self._conn.execute(
-            "SELECT * FROM sync_outbox WHERE status = ? ORDER BY created_at_utc ASC",
+            "SELECT * FROM sync_outbox WHERE status = ? ORDER BY rowid ASC",
             (OutboxStatus.PENDING.value,),
         ).fetchall()
         return [

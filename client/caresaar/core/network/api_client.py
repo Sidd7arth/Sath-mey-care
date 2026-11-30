@@ -35,6 +35,7 @@ class RemotePatient(BaseModel):
 class RemoteSession(BaseModel):
     user_id: UUID
     access_token: str = Field(min_length=1, repr=False)
+    refresh_token: str | None = Field(default=None, min_length=1, repr=False)
 
 
 class RemoteConsultation(BaseModel):
@@ -64,11 +65,22 @@ class RemoteTranscript(BaseModel):
     patient_id: str
     transcription_status: str
     transcript_text: str | None = None
+    original_transcript_text: str | None = None
     detected_language: str | None = None
     edited_by_user: bool = False
     error_code: str | None = None
     error_message: str | None = None
     updated_at: datetime
+
+
+class RemoteTranscriptSummary(BaseModel):
+    consultation_id: str
+    recorded_at: datetime
+
+
+class RemoteTranscriptHistory(BaseModel):
+    items: list[RemoteTranscriptSummary]
+    next_offset: int | None
 
 
 class RemoteExtractedMedication(BaseModel):
@@ -163,6 +175,7 @@ class RemoteMedicationSearchResponse(BaseModel):
 
 
 class RemoteScheduleTts(BaseModel):
+    local_time: str | None = None
     schedule_id: str
     schedule_version: int
     phrase_hash: str
@@ -186,7 +199,14 @@ class RemoteCaregiver(BaseModel):
     created_at: datetime
 
 
+class RemoteDemoBinding(BaseModel):
+    patient_id: UUID
+    schedule_id: UUID
+    event_id: UUID
+
+
 class RemoteNotificationAttempt(BaseModel):
+    mocked: bool = False
     id: str
     reminder_event_id: str
     channel: str
@@ -290,6 +310,16 @@ class CaresaarApiClient:
         except ValueError:
             raise ClientError(ErrorKind.SERVER_ERROR, "The sign-up response was invalid.") from None
 
+    def refresh_session(self, refresh_token: str) -> RemoteSession:
+        response = self._request("POST", "/api/v1/auth/refresh", json={"refresh_token": refresh_token})
+        try:
+            session = RemoteSession.model_validate_json(response.content)
+        except ValidationError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The sign-in response was invalid.") from None
+        if not session.refresh_token:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The sign-in response was incomplete.")
+        return session
+
     def get_primary_patient(self) -> RemotePatient | None:
         response = self._request("GET", "/api/v1/patients/me")
         try:
@@ -363,7 +393,19 @@ class CaresaarApiClient:
 
     def get_transcript(self, consultation_id: str) -> RemoteTranscript:
         response = self._request("GET", f"/api/v1/consultations/{consultation_id}/transcript")
-        return RemoteTranscript.model_validate(response.json())
+        try:
+            return RemoteTranscript.model_validate_json(response.content)
+        except ValidationError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The transcript could not be loaded.") from None
+
+    def list_transcripts(self, patient_id: str, offset: int = 0) -> RemoteTranscriptHistory:
+        response = self._request(
+            "GET", f"/api/v1/patients/{patient_id}/transcripts", params={"offset": offset}
+        )
+        try:
+            return RemoteTranscriptHistory.model_validate_json(response.content)
+        except ValidationError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The transcripts could not be loaded.") from None
 
     def update_transcript(self, consultation_id: str, transcript_text: str) -> RemoteTranscript:
         response = self._request(
@@ -437,12 +479,21 @@ class CaresaarApiClient:
         )
         return RemoteScheduleTts.model_validate(response.json())
 
+    def bind_demo_approval(self, occurrence_id: str, scheduled_at: datetime,
+                           approved_at: datetime) -> RemoteDemoBinding:
+        response = self._request("POST", "/api/v1/development/reminder-demo/approval", json={
+            "occurrence_id": occurrence_id, "scheduled_at": scheduled_at.isoformat(),
+            "approved_at": approved_at.isoformat(),
+        })
+        return RemoteDemoBinding.model_validate(response.json())
+
     def register_caregiver(
         self,
         patient_id: str,
         display_name: str,
         phone_e164: str,
         is_primary: bool = True,
+        whatsapp_opt_in_at: datetime | None = None,
     ) -> RemoteCaregiver:
         response = self._request(
             "POST",
@@ -452,6 +503,7 @@ class CaresaarApiClient:
                 "display_name": display_name,
                 "phone_e164": phone_e164,
                 "is_primary": is_primary,
+                "whatsapp_opt_in_at": whatsapp_opt_in_at.isoformat() if whatsapp_opt_in_at else None,
             },
         )
         return RemoteCaregiver.model_validate(response.json())

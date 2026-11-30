@@ -151,3 +151,51 @@ def test_system_tts_and_visual_only_fallbacks(tmp_path: Path) -> None:
         assert card_vis.medicine_name == "Metformin"
     finally:
         db.close()
+
+
+def test_demo_prefetch_rejects_wrong_clip_and_keeps_cached_audio(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    from caresaar.feature.reminders.demo import TTS_FIXTURE_UUID, DemoReminder, draft_due_time
+
+    now = datetime(2026, 11, 30, 10, 0, tzinfo=UTC)
+    due = draft_due_time(now)
+    hh_mm = due.strftime("%H:%M")
+    response = {
+        "schedule_id": TTS_FIXTURE_UUID,
+        "schedule_version": 1,
+        "local_time": hh_mm,
+        "announcement_text": f"Reminder for DEMO at {hh_mm}. DEMO Medicine. Practice reminder only. No medicine is needed.",
+        "audio_encoding": "MP3",
+        "language_code": "en-IN",
+        "voice_name": "fixture",
+        "available": True,
+        "phrase_hash": "fixture",
+        "audio_base64": "Y2xpcA==",
+    }
+    backend = FakePlaybackBackend()
+    with closing(DemoReminder(tmp_path, backend)) as demo:
+        event = demo.approve(due, now)
+
+        def api(**changes: object) -> CaresaarApiClient:
+            def handle(request: httpx.Request) -> httpx.Response:
+                assert request.url.path == f"/api/v1/schedules/{TTS_FIXTURE_UUID}/tts"
+                return httpx.Response(200, json={**response, **changes})
+
+            return CaresaarApiClient(transport=httpx.MockTransport(handle))
+
+        saved = demo.prepare_speech(api())
+        assert saved and saved.read_bytes() == b"clip"
+        for changes in [
+            {"schedule_id": "wrong"},
+            {"schedule_version": 2},
+            {"local_time": "00:00"},
+            {"language_code": "hi-IN"},
+            {"announcement_text": "Please take DEMO Medicine."},
+            {"available": False},
+            {"audio_base64": "broken base64"},
+        ]:
+            assert demo.prepare_speech(api(**changes)) is None
+        card = demo.open_due(event.id, due)
+        assert card and card.playback.source == PlaybackSource.CACHED_CLOUD_TTS
+        assert backend.played_files == [saved]

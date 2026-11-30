@@ -71,7 +71,7 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
     )
     app = create_app(
         settings=settings,
-        repo=BackendStateRepository(tmp_path / "sync.db"),
+        repo=BackendStateRepository(tmp_path / "sync.db", reminder_clock=lambda: datetime(2026, 12, 2, tzinfo=UTC)),
         audio_storage=PrivateAudioStorage(tmp_path / "audio"),
         llm_provider=_OneMedLlm(),
         supabase_sync=sb_adapter,
@@ -103,7 +103,7 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
                     "frequency": "once_daily",
                     "local_times": ["08:00"],
                     "food_instruction": "any",
-                    "start_date": "2026-11-30",
+                    "start_date": "2026-11-29",
                     "end_date": "2026-12-02",
                     "timezone": "Asia/Kolkata",
                 }
@@ -158,7 +158,7 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
     assert sync_2.status_code == 200
     assert sync_2.json()["events"][0]["status"] == "ACKNOWLEDGED"
 
-    # Unconfirmed event sets escalation_status=ELIGIBLE
+    # An overdue event without a primary caregiver records the unavailable reason.
     unconf_id = "33333333-3333-3333-3333-333333333333"
     unconf_res = client.post(
         "/api/v1/reminder-events",
@@ -179,7 +179,8 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
         },
     )
     assert unconf_res.status_code == 200
-    assert unconf_res.json()["events"][0]["escalation_status"] == "ELIGIBLE"
+    assert unconf_res.json()["events"][0]["escalation_status"] == "FAILED"
+    assert client.get(f"/api/v1/patients/{pid}/notifications", headers=headers).json()[0]["error_code"] == "no_primary_caregiver"
 
 
 @pytest.mark.anyio

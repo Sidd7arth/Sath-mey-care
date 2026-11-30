@@ -155,3 +155,46 @@ def test_tts_endpoint_synthesizes_and_handles_unavailable(tmp_path: Path) -> Non
         ).status_code
         == 403
     )
+
+
+def test_demo_fixture_requires_development_actor_and_speaks_only_practice_text(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    wire_id = "2e2a6e67-67bb-48cd-972f-11c11d7b6fb2"
+    settings = Settings(app_env="development", auth_mode="dev_local")
+    path = f"/api/v1/schedules/{wire_id}/tts"
+    body = {"local_time": "15:49", "language": "en-IN"}
+    headers = {"Authorization": "Bearer dev:reminder-demo"}
+    for env in ("development", "staging"):
+        app = create_app(
+            settings=replace(settings, app_env=env),
+            repo=BackendStateRepository(tmp_path / f"{env}.db"),
+            audio_storage=PrivateAudioStorage(tmp_path / "audio"),
+            tts_provider=GoogleTtsAdapter(settings=Settings()),
+        )
+        with TestClient(app) as client:
+            assert client.post(path, json=body).status_code == 401
+            assert (
+                client.post(
+                    path, headers={"Authorization": "Bearer dev:other"}, json=body
+                ).status_code
+                == 404
+            )
+            response = client.post(path, headers=headers, json=body)
+            if env == "staging":
+                assert response.status_code == 404
+                continue
+            assert response.status_code == 200
+            data = response.json()
+            assert data["available"] is False
+            assert data["error_code"] == "tts_unconfigured"
+            assert data["local_time"] == "15:49" and data["schedule_version"] == 1
+            assert data["announcement_text"] == (
+                "Reminder for DEMO at 15:49. DEMO Medicine. Practice reminder only. No medicine is needed."
+            )
+            assert (
+                client.post(path, headers=headers, json={**body, "local_time": "now"}).status_code
+                == 422
+            )

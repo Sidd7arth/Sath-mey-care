@@ -46,8 +46,19 @@ class TranscriptResponse(BaseModel):
     patient_id: UUID
     transcription_status: TranscriptionStatus
     transcript_text: str | None = None
+    original_transcript_text: str | None = None
     detected_language: str | None = None
     edited_by_user: bool = False
     error_code: str | None = None
     error_message: str | None = None
     updated_at: datetime
+
+
+class TranscriptSummary(BaseModel):
+    consultation_id: UUID
+    recorded_at: datetime
+
+
+class TranscriptHistoryResponse(BaseModel):
+    items: list[TranscriptSummary]
+    next_offset: int | None

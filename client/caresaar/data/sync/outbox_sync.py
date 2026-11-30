@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from typing import Any, Protocol
 
-from caresaar.core.error.errors import ClientError
-from caresaar.core.network.api_client import CaresaarApiClient
+from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.data.local.database import LocalDatabase
 
 
@@ -17,7 +17,11 @@ class SyncBatchOutcome:
     failed: int
 
 
-def flush_outbox(db: LocalDatabase, api: CaresaarApiClient) -> SyncBatchOutcome:
+class ReminderSyncApi(Protocol):
+    def sync_reminder_events(self, events: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+
+def flush_outbox(db: LocalDatabase, api: ReminderSyncApi) -> SyncBatchOutcome:
     """Drain pending local reminder outbox events idempotently when online."""
     pending = db.list_pending_outbox()
     if not pending:
@@ -27,14 +31,43 @@ def flush_outbox(db: LocalDatabase, api: CaresaarApiClient) -> SyncBatchOutcome:
     if not event_ops:
         return SyncBatchOutcome(attempted=0, synced=0, failed=0)
 
-    events_payload = [json.loads(op.payload_json) for op in event_ops]
-    try:
-        api.sync_reminder_events(events_payload)
-    except ClientError as exc:
-        for op in event_ops:
-            db.mark_outbox_retry(op.operation_id, exc.message)
-        return SyncBatchOutcome(attempted=len(event_ops), synced=0, failed=len(event_ops))
-
+    # Send the latest saved action per occurrence so a queued unconfirmed snapshot
+    # cannot alert ahead of an acknowledgement saved offline before reconnect.
+    groups: dict[str, list[str]] = {}
+    latest: dict[str, dict[str, Any]] = {}
     for op in event_ops:
-        db.mark_outbox_completed(op.operation_id)
-    return SyncBatchOutcome(attempted=len(event_ops), synced=len(event_ops), failed=0)
+        payload = json.loads(op.payload_json)
+        eid = payload["event_id"]
+        groups.setdefault(eid, []).append(op.operation_id)
+        latest[eid] = payload
+    events = list(latest.values())
+    synced = 0
+    for index in range(0, len(events), 200):
+        batch = events[index : index + 200]
+        ops = [op_id for item in batch for op_id in groups[item["event_id"]]]
+        try:
+            result = api.sync_reminder_events(batch)
+            receipts = result.get("events")
+            if (
+                not isinstance(receipts, list)
+                or len(receipts) != len(batch)
+                or {
+                    r["id"]
+                    for r in receipts
+                    if isinstance(r, dict) and isinstance(r.get("id"), str)
+                }
+                != {item["event_id"] for item in batch}
+            ):
+                raise ClientError(
+                    ErrorKind.SERVER_ERROR, "The backend did not confirm every occurrence."
+                )
+        except (ClientError, ValueError) as exc:
+            # Being offline is recoverable regardless of how often the patient checks.
+            if isinstance(exc, ClientError) and exc.kind != ErrorKind.NETWORK_UNAVAILABLE:
+                for op_id in ops:
+                    db.mark_outbox_retry(op_id, exc.kind.value)
+            continue
+        for op_id in ops:
+            db.mark_outbox_completed(op_id)
+        synced += len(ops)
+    return SyncBatchOutcome(len(event_ops), synced, len(event_ops) - synced)
