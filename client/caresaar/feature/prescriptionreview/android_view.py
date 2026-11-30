@@ -22,6 +22,7 @@ from caresaar.feature.prescriptionreview.presenter import (
     CandidateDecision,
     EditableMedicationCandidate,
     PrescriptionReviewPresenter,
+    parse_review_date,
 )
 from caresaar.feature.prescriptionreview.strings import EN, HI
 
@@ -165,7 +166,7 @@ class PrescriptionReviewView:
             fields[key].hint_text = "YYYY-MM-DD"
         times = ft.TextField(
             label=strings["times"], value=", ".join(candidate.local_times),
-            hint_text="08:00, 20:00", text_size=18,
+            text_size=18,
         )
         frequency = ft.Dropdown(
             label=strings["frequency"],
@@ -203,17 +204,27 @@ class PrescriptionReviewView:
                 food_instruction=food.value or "",
             )
             decision.value = strings[candidate.decision.value]
-            issues = candidate.schedule_issues() if candidate.decision == CandidateDecision.ACCEPTED else []
-            issue.visible = bool(issues)
+            expected_count = DAILY_FREQUENCIES.get(candidate.frequency or "")
+            errors = {
+                key: strings[reason].format(count=expected_count)
+                for key, reason in candidate.schedule_field_errors().items()
+            }
+            validating = candidate.decision == CandidateDecision.ACCEPTED
+            issue.visible = validating and bool(errors)
             issue.value = (
-                strings["complete_fields"].format(fields=", ".join(strings[key] for key in issues))
-                if issues else ""
+                strings["complete_fields"].format(fields=", ".join(strings[key] for key in errors))
+                if issue.visible else ""
             )
-            for key in ("name", "strength", "formulation", "dose_instruction"):
-                fields[key].error = strings["required_field"] if key in issues else None
-            frequency.error_text = strings["required_field"] if "frequency" in issues else None
-            food.error_text = strings["required_field"] if "food_instruction" in issues else None
-            times.error = strings["required_field"] if "times" in issues else None
+            for key, field in fields.items():
+                # Lookup and duration can flag a single field before the medicine is included.
+                flagged = candidate.decision == CandidateDecision.PENDING and field.error is not None
+                field.error = errors.get(key) if validating or flagged else None
+            frequency.error_text = errors.get("frequency") if validating else None
+            food.error_text = errors.get("food_instruction") if validating else None
+            times.error = errors.get("times") if validating else None
+            if self._feedback.value:
+                self._show_review_error()
+                self._feedback_notice.visible = bool(self._feedback.value)
             summary.visible = not editor.visible and candidate.decision == CandidateDecision.ACCEPTED
             if summary.visible:
                 summary.value = strings["schedule_summary"].format(
@@ -271,22 +282,27 @@ class PrescriptionReviewView:
             finally:
                 self._set_busy(None)
 
-        async def clear_lookup() -> None:
-            if details.controls:
+        async def field_changed(event: ft.Event) -> None:
+            if self.busy:
+                return
+            if any(event.control is fields[key] for key in ("name", "strength", "formulation")):
                 details.controls.clear()
                 details.visible = False
-                details.update()
+            collect()
+            self.control.update()
 
-        for key in ("name", "strength", "formulation"):
-            fields[key].on_change = clear_lookup
+        for field in (*fields.values(), times):
+            field.on_change = field_changed
+        frequency.on_select = field_changed
+        food.on_select = field_changed
 
         async def use_duration() -> None:
             if candidate.duration_days is None:
                 return
             start_text = (fields["start_date"].value or "").strip()
             try:
-                start = date.fromisoformat(start_text)
-                if start.isoformat() != start_text:
+                start = parse_review_date(start_text)
+                if start is None:
                     raise ValueError
                 fields["end_date"].value = (start + timedelta(days=candidate.duration_days - 1)).isoformat()
                 fields["start_date"].error = None
@@ -298,10 +314,7 @@ class PrescriptionReviewView:
         async def pick_date(key: str, label: str) -> None:
             field = fields[key]
             current = (field.value or "").strip()
-            try:
-                selected = date.fromisoformat(current)
-            except ValueError:
-                selected = None
+            selected = parse_review_date(current)
             today = datetime.now(ZoneInfo(self._patient.timezone)).date()
             picker = ft.DatePicker(
                 value=selected,

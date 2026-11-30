@@ -29,6 +29,14 @@ DAILY_FREQUENCIES = {
 FOOD_INSTRUCTIONS = ("before_food", "after_food", "with_food", "any")
 
 
+def parse_review_date(value: str) -> date | None:
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
+
+
 class CandidateDecision(str, Enum):
     PENDING = "PENDING"
     ACCEPTED = "ACCEPTED"
@@ -54,32 +62,33 @@ class EditableMedicationCandidate:
     end_date: str = ""
     decision: CandidateDecision = CandidateDecision.PENDING
 
-    def schedule_issues(self) -> list[str]:
-        issues = [
-            field_name for field_name in ("name", "strength", "formulation", "dose_instruction")
-            if not (getattr(self, field_name) or "").strip()
-        ]
+    def schedule_field_errors(self) -> dict[str, str]:
+        errors = {
+            key: "required_field" for key in ("name", "strength", "formulation", "dose_instruction")
+            if not (getattr(self, key) or "").strip()
+        }
         if self.frequency not in DAILY_FREQUENCIES:
-            issues.append("frequency")
+            errors["frequency"] = "select_frequency"
         expected_count = DAILY_FREQUENCIES.get(self.frequency or "")
-        if (
-            not self.local_times
-            or (expected_count is not None and len(self.local_times) != expected_count)
-            or len(set(self.local_times)) != len(self.local_times)
-            or any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", t) for t in self.local_times)
-        ):
-            issues.append("times")
+        if not self.local_times:
+            errors["times"] = "required_field"
+        elif any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", t) for t in self.local_times):
+            errors["times"] = "invalid_time"
+        elif len(set(self.local_times)) != len(self.local_times):
+            errors["times"] = "duplicate_times"
+        elif expected_count is not None and len(self.local_times) != expected_count:
+            errors["times"] = "time_count"
         if self.food_instruction not in FOOD_INSTRUCTIONS:
-            issues.append("food_instruction")
-        try:
-            start = date.fromisoformat(self.start_date)
-            end = date.fromisoformat(self.end_date)
-            dates_valid = start.isoformat() == self.start_date and end.isoformat() == self.end_date
-            if not dates_valid or start > end:
-                issues.append("dates")
-        except ValueError:
-            issues.append("dates")
-        return issues
+            errors["food_instruction"] = "select_food"
+        start = parse_review_date(self.start_date)
+        end = parse_review_date(self.end_date)
+        if start is None:
+            errors["start_date"] = "invalid_date" if self.start_date else "required_field"
+        if end is None:
+            errors["end_date"] = "invalid_date" if self.end_date else "required_field"
+        elif start is not None and end < start:
+            errors["end_date"] = "end_before_start"
+        return errors
 
 
 @dataclass
@@ -202,8 +211,26 @@ class PrescriptionReviewPresenter:
                     item.end_date = end_date
                 if decision is not None:
                     item.decision = decision
+                if self.state.error_key in ("decide_each", "accept_one", "incomplete_schedule"):
+                    self._validate_review()
                 return item
         raise KeyError(f"Candidate medication not found: {candidate_id}")
+
+    def _validate_review(self) -> bool:
+        accepted = [c for c in self.state.candidates if c.decision == CandidateDecision.ACCEPTED]
+        if any(c.decision == CandidateDecision.PENDING for c in self.state.candidates):
+            self.state.error_key = "decide_each"
+            self.state.error_message = "Review or reject each medication before approving."
+        elif not accepted:
+            self.state.error_key = "accept_one"
+            self.state.error_message = "Include at least one reviewed medication before approving."
+        elif any(c.schedule_field_errors() for c in accepted):
+            self.state.error_key = "incomplete_schedule"
+            self.state.error_message = "Complete the highlighted medication and schedule fields before approving."
+        else:
+            self.state.error_key = None
+            self.state.error_message = None
+        return self.state.error_key is None
 
     def confirm_and_activate(
         self,
@@ -218,29 +245,14 @@ class PrescriptionReviewPresenter:
         if self._pending_save is not None:
             return self._persist_confirmation(self._pending_save)
 
-        if any(c.decision == CandidateDecision.PENDING for c in self.state.candidates):
-            self.state.error_key = "decide_each"
-            self.state.error_message = "Review or reject each medication before approving."
+        if not self._validate_review():
             return None
 
         accepted = [
             c for c in self.state.candidates if c.decision == CandidateDecision.ACCEPTED
         ]
-        if not accepted:
-            self.state.error_key = "accept_one"
-            self.state.error_message = (
-                "Include at least one reviewed medication before approving."
-            )
-            return None
-
         med_payloads: list[dict[str, object]] = []
         for c in accepted:
-            if c.schedule_issues():
-                self.state.error_key = "incomplete_schedule"
-                self.state.error_message = (
-                    "Complete the highlighted medication and schedule fields before approving."
-                )
-                return None
             med_payloads.append(
                 {
                     "medication_id": c.id,

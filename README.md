@@ -75,6 +75,8 @@ Live transcription requires the Google Cloud Speech-to-Text API enabled for the 
 
 After saving or reopening a transcript, tap **Review Medicines**. The Android shell opens `prescription_review_route(consultation_id)` using the signed-in account's private SQLite database. Tap **Find medicines in transcript** to call the configured LLM, then review the source quotes and approve the schedule when the instructions are clear.
 
+After you tap **Include in schedule**, field warnings update as you type or select a value. The form flags duplicate times, times that do not match the selected daily frequency, and a last day earlier than the start date. Tap **Approve final schedule** when the details are correct.
+
 The approval screen supports fixed daily times and requires the user to review a start date and inclusive last day. It can fill the last day from an explicitly extracted duration once the user enters a start date. After approval and local save, the Android shell registers upcoming occurrences and prepares speech while online. From Home, open **Medicine Reminder** to check the next occurrence and Android permissions. Tapping a due notification opens the local card and plays cached speech when available, with an Android offline voice as the fallback. The initial scheduling window covers the next two calendar days. Opening the reminder screen refreshes that window. Use **Sync caregiver alerts** when online to upload pending reminder actions.
 
 ### Android reminder checkpoint
