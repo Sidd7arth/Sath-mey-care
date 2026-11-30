@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -135,6 +135,8 @@ class RemoteConfirmedSchedule(BaseModel):
     frequency: str
     local_times: list[str]
     food_instruction: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
     timezone: str
     is_active: bool
     schedule_version: int
@@ -406,12 +408,15 @@ class CaresaarApiClient:
         return RemoteTranscript.model_validate(response.json())
 
     def extract_consultation(self, consultation_id: str) -> RemoteExtractionResponse:
-        response = self._request("POST", f"/api/v1/consultations/{consultation_id}/extract")
-        return RemoteExtractionResponse.model_validate(response.json())
+        response = self._request(
+            "POST", f"/api/v1/consultations/{consultation_id}/extract",
+            timeout=max(self._timeout, 40.0),
+        )
+        return RemoteExtractionResponse.model_validate_json(response.content)
 
     def get_extraction(self, consultation_id: str) -> RemoteExtractionResponse:
         response = self._request("GET", f"/api/v1/consultations/{consultation_id}/extraction")
-        return RemoteExtractionResponse.model_validate(response.json())
+        return RemoteExtractionResponse.model_validate_json(response.content)
 
     def confirm_prescription(
         self,
@@ -424,7 +429,7 @@ class CaresaarApiClient:
             f"/api/v1/prescriptions/{prescription_id}/confirm",
             json={"confirmed_by": confirmed_by, "medications": medications},
         )
-        return RemotePrescriptionConfirmResponse.model_validate(response.json())
+        return RemotePrescriptionConfirmResponse.model_validate_json(response.content)
 
     def search_medications(
         self,
@@ -436,8 +441,9 @@ class CaresaarApiClient:
             "POST",
             "/api/v1/medications/search",
             json={"name": name, "strength": strength, "formulation": formulation},
+            timeout=max(self._timeout, 20.0),
         )
-        return RemoteMedicationSearchResponse.model_validate(response.json())
+        return RemoteMedicationSearchResponse.model_validate_json(response.content)
 
     def get_patient_schedule(self, patient_id: str) -> list[RemoteConfirmedSchedule]:
         response = self._request("GET", f"/api/v1/patients/{patient_id}/schedule")

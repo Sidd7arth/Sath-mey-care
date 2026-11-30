@@ -99,8 +99,12 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
                     "name": "Amlong",
                     "strength": "5 mg",
                     "formulation": "tablet",
+                    "dose_instruction": "1 tablet",
                     "frequency": "once_daily",
                     "local_times": ["08:00"],
+                    "food_instruction": "any",
+                    "start_date": "2026-11-30",
+                    "end_date": "2026-12-02",
                     "timezone": "Asia/Kolkata",
                 }
             ],

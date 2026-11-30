@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -56,6 +56,8 @@ class ActiveScheduleSummary(BaseModel):
     frequency: str
     local_times: list[str]
     food_instruction: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
     timezone: str
     is_active: bool
     schedule_version: int

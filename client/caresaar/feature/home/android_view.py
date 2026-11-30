@@ -6,6 +6,8 @@ import asyncio
 import os
 from hashlib import sha256
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
+from uuid import UUID
 
 import flet as ft
 from flet_audio_recorder import AudioRecorder  # type: ignore[import-untyped]
@@ -16,13 +18,22 @@ from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient, RemoteTranscript
 from caresaar.core.ui.strings import get_strings
 from caresaar.core.ui.theme import DEFAULT_THEME
-from caresaar.feature.home.presenter import HomeSummary
+from caresaar.data.local.database import LocalDatabase
+from caresaar.feature.home.presenter import HomePresenter, HomeSummary
+from caresaar.feature.medicines.presenter import MedicinesPresenter
 from caresaar.feature.onboarding.presenter import PatientSetupPresenter, load_backend_origin
+from caresaar.feature.prescriptionreview.android_view import (
+    REVIEW_ROUTE_PREFIX,
+    PrescriptionReviewView,
+    SchedulesSaved,
+    prescription_review_route,
+)
+from caresaar.feature.prescriptionreview.presenter import PrescriptionReviewPresenter
 from caresaar.feature.recording.android_view import AndroidConsultationView
 from caresaar.feature.transcript.android_history import AndroidTranscriptHistory
 
 
-async def show_home(page: ft.Page) -> None:
+async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None = None) -> None:
     theme = DEFAULT_THEME
     page.theme_mode = ft.ThemeMode.LIGHT
     page.theme = ft.Theme(color_scheme_seed=theme.accent)
@@ -47,6 +58,9 @@ async def show_home(page: ft.Page) -> None:
     notice: str | None = None
     consultation: AndroidConsultationView | None = None
     history: AndroidTranscriptHistory | None = None
+    review_db: LocalDatabase | None = None
+    review_view: PrescriptionReviewView | None = None
+    review_id: str | None = None
     content = ft.Column(
         spacing=20,
         scroll=ft.ScrollMode.AUTO,
@@ -58,6 +72,10 @@ async def show_home(page: ft.Page) -> None:
     name = ft.TextField(max_length=120, capitalization=ft.TextCapitalization.WORDS)
 
     def render() -> None:
+        if review_view is not None:
+            content.controls = [review_view.control]
+            page.update()
+            return
         if consultation is not None:
             content.controls = [consultation.control]
             page.update()
@@ -293,6 +311,7 @@ async def show_home(page: ft.Page) -> None:
             language=language,
             on_back=close_consultation,
             on_session_expired=expire_session,
+            on_transcript_reviewed=open_review,
             saved_transcript=saved_transcript,
         )
         render()
@@ -314,6 +333,59 @@ async def show_home(page: ft.Page) -> None:
         )
         render()
         await history.load()
+
+    async def schedules_saved(ids: tuple[str, ...]) -> None:
+        nonlocal summary
+        try:
+            if on_schedules_saved is not None:
+                await on_schedules_saved(ids)
+        finally:
+            if review_db is not None:
+                summary = await asyncio.to_thread(HomePresenter(review_db).load_summary)
+
+    def apply_route(route: str) -> None:
+        nonlocal review_db, review_view, review_id, feedback
+        if review_view is not None and review_view.busy:
+            return
+        consultation_id = None
+        if isinstance(route, str) and route.startswith(REVIEW_ROUTE_PREFIX):
+            try:
+                consultation_id = str(UUID(route.removeprefix(REVIEW_ROUTE_PREFIX)))
+            except ValueError:
+                return
+        if review_view is not None and consultation_id == review_id:
+            return
+        if review_db is not None:
+            review_db.close()
+            review_db = None
+        review_view = None
+        review_id = None
+        patient = summary.patient if summary else None
+        if consultation_id and setup and setup.signed_in and api and patient:
+            try:
+                review_db = setup.open_local_database()
+            except (OSError, SQLiteError, ClientError):
+                feedback = "local_data_unavailable"
+            else:
+                review_id = consultation_id
+                review_view = PrescriptionReviewView(
+                    consultation_id, patient, language,
+                    PrescriptionReviewPresenter(api, review_db), MedicinesPresenter(api),
+                    review_back, schedules_saved,
+                )
+        render()
+
+    async def review_back() -> None:
+        apply_route("/")
+        await page.push_route("/")
+
+    async def open_review(consultation_id: str) -> None:
+        route = prescription_review_route(consultation_id)
+        apply_route(route)
+        await page.push_route(route)
+
+    async def route_changed(event: ft.RouteChangeEvent) -> None:
+        apply_route(event.route)
 
     async def on_lifecycle(event: ft.AppLifecycleStateChangeEvent) -> None:
         if consultation is not None:
@@ -415,6 +487,8 @@ async def show_home(page: ft.Page) -> None:
         render()
 
     page.on_app_lifecycle_state_change = on_lifecycle
+    page.on_route_change = route_changed
     page.add(ft.SafeArea(content, expand=True, minimum_padding=24))
     render()
     await restore_sign_in()
+    apply_route(page.route)

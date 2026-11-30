@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -88,6 +88,8 @@ class ConfirmedScheduleRecord:
     frequency: str
     local_times: tuple[str, ...]
     food_instruction: str | None
+    start_date: date | None
+    end_date: date | None
     timezone: str
     is_active: bool
     schedule_version: int
@@ -180,6 +182,7 @@ CREATE TABLE IF NOT EXISTS consultations (
     audio_sample_rate_hz INTEGER,
     audio_duration_seconds REAL,
     transcript_text TEXT,
+    original_transcript_text TEXT,
     detected_language TEXT,
     transcription_status TEXT NOT NULL,
     edited_by_user INTEGER NOT NULL DEFAULT 0,
@@ -307,6 +310,13 @@ class BackendStateRepository:
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_BACKEND_SCHEMA)
+        columns = self._conn.execute("PRAGMA table_info(consultations)").fetchall()
+        if not any(column["name"] == "original_transcript_text" for column in columns):
+            self._conn.execute("ALTER TABLE consultations ADD COLUMN original_transcript_text TEXT")
+            self._conn.execute(
+                "UPDATE consultations SET original_transcript_text = transcript_text "
+                "WHERE edited_by_user = 0"
+            )
         self._conn.commit()
 
     def close(self) -> None:
@@ -511,6 +521,7 @@ class BackendStateRepository:
                 """
                 UPDATE consultations
                 SET transcription_status = ?, transcript_text = ?, detected_language = ?,
+                    original_transcript_text = COALESCE(original_transcript_text, ?),
                     edited_by_user = 0, error_code = ?, error_message = ?, updated_at = ?
                 WHERE id = ? AND edited_by_user = 0
                 """,
@@ -518,6 +529,7 @@ class BackendStateRepository:
                     transcription_status.value,
                     transcript_text,
                     detected_language,
+                    transcript_text if transcription_status == TranscriptionStatus.SUCCEEDED else None,
                     error_code,
                     error_message,
                     now.isoformat(),
@@ -578,6 +590,12 @@ class BackendStateRepository:
         )
 
         with self._conn:
+            finalized = self._conn.execute(
+                "SELECT 1 FROM prescriptions WHERE consultation_id = ? AND status = ?",
+                (consultation_id, PrescriptionStatus.CONFIRMED.value),
+            ).fetchone()
+            if finalized:
+                return self.get_extraction_for_consultation(consultation_id, actor_user_id)
             existing = self._conn.execute(
                 """
                 SELECT id FROM prescriptions
@@ -681,7 +699,7 @@ class BackendStateRepository:
                 detail="No extraction available for this consultation yet.",
             )
         med_rows = self._conn.execute(
-            "SELECT id FROM medications WHERE prescription_id = ? ORDER BY created_at ASC",
+            "SELECT id FROM medications WHERE prescription_id = ? ORDER BY rowid",
             (rx_row["id"],),
         ).fetchall()
         payload = ExtractionPayload.model_validate_json(rx_row["extraction_json"])
@@ -719,6 +737,23 @@ class BackendStateRepository:
         self.assert_patient_access(patient_id, actor_user_id)
 
         current_status = PrescriptionStatus(rx_row["status"])
+        if current_status == PrescriptionStatus.CONFIRMED and rx_row["confirmed_by"] == body.confirmed_by:
+            schedules = [
+                item for item in self.list_active_schedules_for_patient(patient_id, actor_user_id)
+                if item.prescription_id == prescription_id
+            ]
+            schedules_by_medication = {item.medication_id: item for item in schedules}
+            if len(schedules) == len(body.medications) and all(
+                (saved := schedules_by_medication.get(str(reviewed.medication_id))) is not None
+                and saved.schedule_version == 1
+                and all(
+                    getattr(saved, key) == value
+                    for key, value in reviewed.model_dump(exclude={"medication_id", "local_times"}).items()
+                )
+                and saved.local_times == tuple(reviewed.local_times)
+                for reviewed in body.medications
+            ):
+                return current_status, datetime.fromisoformat(rx_row["confirmed_at"]), schedules
         if current_status in (PrescriptionStatus.CONFIRMED, PrescriptionStatus.SUPERSEDED):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -735,11 +770,11 @@ class BackendStateRepository:
         confirmed_med_ids: set[str] = set()
 
         with self._conn:
-            self._conn.execute(
+            claim = self._conn.execute(
                 """
                 UPDATE prescriptions
                 SET status = ?, confirmed_by = ?, confirmed_at = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status IN ('DRAFT', 'NEEDS_REVIEW')
                 """,
                 (
                     PrescriptionStatus.CONFIRMED.value,
@@ -749,6 +784,8 @@ class BackendStateRepository:
                     prescription_id,
                 ),
             )
+            if claim.rowcount != 1:
+                raise HTTPException(status_code=409, detail="Prescription was already finalized.")
 
             for item in body.medications:
                 med_id = str(item.medication_id) if item.medication_id else str(uuid4())
@@ -775,6 +812,11 @@ class BackendStateRepository:
                         ),
                     )
                 else:
+                    if item.medication_id is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="A medication candidate changed. Reload the prescription and review it again.",
+                        )
                     self._conn.execute(
                         """
                         INSERT INTO medications (
@@ -837,6 +879,8 @@ class BackendStateRepository:
                         frequency=item.frequency,
                         local_times=tuple(item.local_times),
                         food_instruction=item.food_instruction,
+                        start_date=item.start_date,
+                        end_date=item.end_date,
                         timezone=item.timezone,
                         is_active=True,
                         schedule_version=1,
@@ -901,6 +945,8 @@ class BackendStateRepository:
                 frequency=r["frequency"],
                 local_times=tuple(json.loads(r["local_times_json"])),
                 food_instruction=r["food_instruction"],
+                start_date=date.fromisoformat(r["start_date"]) if r["start_date"] else None,
+                end_date=date.fromisoformat(r["end_date"]) if r["end_date"] else None,
                 timezone=r["timezone"],
                 is_active=bool(r["is_active"]),
                 schedule_version=int(r["schedule_version"]),
@@ -941,6 +987,8 @@ class BackendStateRepository:
             frequency=row["frequency"],
             local_times=tuple(json.loads(row["local_times_json"])),
             food_instruction=row["food_instruction"],
+            start_date=date.fromisoformat(row["start_date"]) if row["start_date"] else None,
+            end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
             timezone=row["timezone"],
             is_active=bool(row["is_active"]),
             schedule_version=int(row["schedule_version"]),
@@ -973,6 +1021,8 @@ class BackendStateRepository:
         self.assert_patient_access(patient_id, actor_user_id)
 
         now = datetime.now(UTC)
+        if food_instruction is None:
+            food_instruction = row["food_instruction"]
         new_version = int(row["schedule_version"]) + 1
         before_data = {
             "frequency": row["frequency"],
@@ -1026,6 +1076,8 @@ class BackendStateRepository:
             frequency=frequency,
             local_times=tuple(local_times),
             food_instruction=food_instruction,
+            start_date=date.fromisoformat(row["start_date"]) if row["start_date"] else None,
+            end_date=date.fromisoformat(row["end_date"]) if row["end_date"] else None,
             timezone=row["timezone"],
             is_active=bool(row["is_active"]),
             schedule_version=new_version,

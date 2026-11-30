@@ -63,7 +63,7 @@ def test_safety_validator_flags_missing_fields_and_ungrounded_quotes() -> None:
                     "times": [],
                     "food_instruction": "after_food",
                     "duration_days": None,
-                    "source_quotes": ["Take Metformin after dinner."],
+                    "source_quotes": ["Take Metformin after dinner.", "An invented quote."],
                     "confidence": 0.94,
                     "needs_review": False,
                     "missing_fields": [],
@@ -77,6 +77,8 @@ def test_safety_validator_flags_missing_fields_and_ungrounded_quotes() -> None:
     assert "strength" in med.missing_fields
     assert "duration_days" in med.missing_fields
     assert "times" in med.missing_fields
+    assert "source_quotes" in med.missing_fields
+    assert med.source_quotes == ["Take Metformin after dinner."]
 
 
 def test_malformed_llm_json_is_rejected() -> None:
@@ -139,32 +141,47 @@ def test_extraction_requires_confirmation_before_active_schedule_and_creates_aud
     # Unconfirmed extraction must NOT create active schedules
     assert repo.list_active_schedules_for_patient(patient_id, "owner-1") == []
 
-    # Confirm after caregiver sets explicit local time
     rx_id = ext_body["prescription_id"]
     med_id = ext_body["medications"][0]["id"]
-    confirm_resp = client.post(
-        f"/api/v1/prescriptions/{rx_id}/confirm",
-        headers=headers,
-        json={
-            "confirmed_by": "Ananya Sharma",
-            "medications": [
-                {
-                    "medication_id": med_id,
-                    "name": "Metformin",
-                    "strength": "500 mg",
-                    "formulation": "tablet",
-                    "dose_instruction": "1 tablet",
-                    "frequency": "once_daily",
-                    "local_times": ["20:30"],
-                    "food_instruction": "after_food",
-                    "timezone": "Asia/Kolkata",
-                }
-            ],
-        },
-    )
+    confirm_url = f"/api/v1/prescriptions/{rx_id}/confirm"
+    reviewed = {
+        "medication_id": med_id,
+        "name": "Metformin",
+        "strength": "500 mg",
+        "formulation": "tablet",
+        "dose_instruction": "1 tablet",
+        "frequency": "once_daily",
+        "local_times": ["20:30"],
+        "food_instruction": "after_food",
+        "start_date": "2026-11-30",
+        "end_date": "2026-12-02",
+        "timezone": "Asia/Kolkata",
+    }
+    for invalid in (
+        {"dose_instruction": " "},
+        {"end_date": None},
+        {"end_date": "2026-11-29"},
+        {"frequency": "as_needed"},
+        {"frequency": "weekly"},
+        {"frequency": "twice_daily"},
+        {"frequency": "twice_daily", "local_times": ["20:30", "20:30"]},
+        {"food_instruction": "unknown"},
+    ):
+        invalid_body = {"confirmed_by": "Ananya Sharma", "medications": [{**reviewed, **invalid}]}
+        assert client.post(confirm_url, headers=headers, json=invalid_body).status_code == 422
+    assert repo.list_active_schedules_for_patient(patient_id, "owner-1") == []
+
+    body = {"confirmed_by": "Ananya Sharma", "medications": [reviewed]}
+    confirm_resp = client.post(confirm_url, headers=headers, json=body)
     assert confirm_resp.status_code == 200
     assert confirm_resp.json()["status"] == "CONFIRMED"
     sched_id = confirm_resp.json()["schedules"][0]["id"]
+    assert confirm_resp.json()["schedules"][0]["start_date"] == "2026-11-30"
+    assert confirm_resp.json()["schedules"][0]["end_date"] == "2026-12-02"
+    assert client.post(confirm_url, headers=headers, json=body).json() == confirm_resp.json()
+    assert client.post(f"/api/v1/consultations/{consult_id}/extract", headers=headers).json()[
+        "prescription_id"
+    ] == rx_id
 
     active = repo.list_active_schedules_for_patient(patient_id, "owner-1")
     assert len(active) == 1
@@ -178,6 +195,10 @@ def test_extraction_requires_confirmation_before_active_schedule_and_creates_aud
     )
     assert edit_resp.status_code == 200
     assert edit_resp.json()["schedule_version"] == 2
+    assert edit_resp.json()["end_date"] == "2026-12-02"
+    read_schedule = client.get(f"/api/v1/patients/{patient_id}/schedule", headers=headers)
+    assert read_schedule.json()["schedules"][0]["start_date"] == "2026-11-30"
+    assert read_schedule.json()["schedules"][0]["end_date"] == "2026-12-02"
 
     audits = repo.list_audit_events(patient_id, "owner-1")
     assert [a.action for a in audits] == ["prescription_confirmed", "schedule_edited"]

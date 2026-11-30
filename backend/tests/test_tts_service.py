@@ -122,9 +122,12 @@ def test_tts_endpoint_synthesizes_and_handles_unavailable(tmp_path: Path) -> Non
                     "name": "Metformin",
                     "strength": "500 mg",
                     "formulation": "tablet",
+                    "dose_instruction": "1 tablet",
                     "frequency": "once_daily",
                     "local_times": ["20:30"],
                     "food_instruction": "after_food",
+                    "start_date": "2026-11-30",
+                    "end_date": "2026-12-02",
                     "timezone": "Asia/Kolkata",
                 }
             ],

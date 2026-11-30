@@ -16,7 +16,7 @@ STRICT SAFETY RULES:
 1. NEVER diagnose, prescribe, suggest changes, calculate doses, or infer missing durations/frequencies/times.
 2. If a field (strength, formulation, dose_instruction, frequency, times, food_instruction, duration_days) is missing or ambiguous in the transcript, set it to null (or [] for times), add its field name to missing_fields, and set needs_review = true.
 3. For EVERY medication, include verbatim supporting excerpts in source_quotes from the transcript.
-4. Set times (24h HH:MM) ONLY when explicit clock times or unambiguous standard anchors are stated; otherwise leave times as [] and set needs_review = true.
+4. Set times (24h HH:MM) ONLY when explicit clock times are stated; otherwise leave times as [] and set needs_review = true. For explicit fixed daily instructions use daily, once_daily, twice_daily, three_times_daily, or four_times_daily as applicable. Preserve other stated frequencies without translating them into daily reminders.
 5. Output valid JSON matching schema_version "1.0" with top-level keys ONLY:
    "schema_version" ("1.0"), "language" (e.g. "hi-IN" or "en-IN"), "medications" (array),
    "appointments" (array of strings), "tests" (array of strings),
@@ -60,7 +60,6 @@ def parse_raw_json_response(raw_text: str) -> dict[str, Any]:
 
 def apply_safety_guards(payload: ExtractionPayload, source_transcript: str) -> ExtractionPayload:
     """Enforce deterministic uncertainty flags and missing-field markers."""
-    normalized_transcript = source_transcript.lower()
     guarded_meds: list[ExtractedMedication] = []
 
     for med in payload.medications:
@@ -70,26 +69,29 @@ def apply_safety_guards(payload: ExtractionPayload, source_transcript: str) -> E
             is_empty = val is None or (isinstance(val, list) and len(val) == 0) or (
                 isinstance(val, str) and not val.strip()
             )
-            if is_empty and field_name not in missing:
+            if (is_empty or (field_name == "food_instruction" and val == "unknown")) and field_name not in missing:
                 missing.append(field_name)
 
-        # Verify source quotes exist and trace back when possible
         cleaned_quotes = [q.strip() for q in med.source_quotes if q and q.strip()]
-        quote_grounded = any(q.lower() in normalized_transcript for q in cleaned_quotes)
-        if not cleaned_quotes and "source_quotes" not in missing:
+        grounded_quotes = [
+            match.group()
+            for quote in cleaned_quotes
+            if (match := re.search(re.escape(quote), source_transcript, re.IGNORECASE))
+        ]
+        quote_unverified = not grounded_quotes or len(grounded_quotes) != len(cleaned_quotes)
+        if quote_unverified and "source_quotes" not in missing:
             missing.append("source_quotes")
 
         needs_review = (
             med.needs_review
             or len(missing) > 0
-            or not quote_grounded
             or (med.confidence is None or med.confidence < 0.85)
         )
 
         guarded_meds.append(
             med.model_copy(
                 update={
-                    "source_quotes": cleaned_quotes,
+                    "source_quotes": grounded_quotes,
                     "missing_fields": missing,
                     "needs_review": needs_review,
                 }

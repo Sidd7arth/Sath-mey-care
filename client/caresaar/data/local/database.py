@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -235,56 +236,81 @@ class LocalDatabase:
         medication: ConfirmedMedication,
         schedule: MedicationSchedule,
     ) -> None:
+        self.save_confirmed_schedules([(medication, schedule)])
+
+    def save_confirmed_schedules(
+        self, records: Iterable[tuple[ConfirmedMedication, MedicationSchedule]]
+    ) -> None:
+        """Commit all approved medication/schedule pairs together."""
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO confirmed_medications (
-                    id, patient_id, prescription_id, name, brand_name, generic_name,
-                    strength, formulation, dose_instruction, image_path, image_url,
-                    image_source, image_match_status, source_quote, confirmed_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    medication.id,
-                    medication.patient_id,
-                    medication.prescription_id,
-                    medication.name,
-                    medication.brand_name,
-                    medication.generic_name,
-                    medication.strength,
-                    medication.formulation,
-                    medication.dose_instruction,
-                    medication.image_path,
-                    medication.image_url,
-                    medication.image_source,
-                    medication.image_match_status,
-                    medication.source_quote,
-                    medication.confirmed_at_utc.isoformat(),
-                ),
-            )
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO medication_schedules (
-                    id, medication_id, patient_id, frequency, local_times_json,
-                    food_instruction, start_date, end_date, timezone, is_active,
-                    schedule_version, confirmed_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    schedule.id,
-                    schedule.medication_id,
-                    schedule.patient_id,
-                    schedule.frequency,
-                    json.dumps(list(schedule.local_times)),
-                    schedule.food_instruction,
-                    schedule.start_date.isoformat() if schedule.start_date else None,
-                    schedule.end_date.isoformat() if schedule.end_date else None,
-                    schedule.timezone,
-                    1 if schedule.is_active else 0,
-                    schedule.schedule_version,
-                    schedule.confirmed_at_utc.isoformat(),
-                ),
-            )
+            for medication, schedule in records:
+                self._write_confirmed_schedule(medication, schedule)
+
+    def _write_confirmed_schedule(
+        self, medication: ConfirmedMedication, schedule: MedicationSchedule
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO confirmed_medications (
+                id, patient_id, prescription_id, name, brand_name, generic_name,
+                strength, formulation, dose_instruction, image_path, image_url,
+                image_source, image_match_status, source_quote, confirmed_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name, brand_name = excluded.brand_name,
+                generic_name = excluded.generic_name, strength = excluded.strength,
+                formulation = excluded.formulation, dose_instruction = excluded.dose_instruction,
+                image_path = excluded.image_path, image_url = excluded.image_url,
+                image_source = excluded.image_source, image_match_status = excluded.image_match_status,
+                source_quote = excluded.source_quote, confirmed_at_utc = excluded.confirmed_at_utc
+            """,
+            (
+                medication.id,
+                medication.patient_id,
+                medication.prescription_id,
+                medication.name,
+                medication.brand_name,
+                medication.generic_name,
+                medication.strength,
+                medication.formulation,
+                medication.dose_instruction,
+                medication.image_path,
+                medication.image_url,
+                medication.image_source,
+                medication.image_match_status,
+                medication.source_quote,
+                medication.confirmed_at_utc.isoformat(),
+            ),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO medication_schedules (
+                id, medication_id, patient_id, frequency, local_times_json,
+                food_instruction, start_date, end_date, timezone, is_active,
+                schedule_version, confirmed_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                frequency = excluded.frequency, local_times_json = excluded.local_times_json,
+                food_instruction = excluded.food_instruction, start_date = excluded.start_date,
+                end_date = excluded.end_date, timezone = excluded.timezone,
+                is_active = excluded.is_active, schedule_version = excluded.schedule_version,
+                confirmed_at_utc = excluded.confirmed_at_utc
+            """,
+            (
+                schedule.id,
+                schedule.medication_id,
+                schedule.patient_id,
+                schedule.frequency,
+                json.dumps(list(schedule.local_times)),
+                schedule.food_instruction,
+                schedule.start_date.isoformat() if schedule.start_date else None,
+                schedule.end_date.isoformat() if schedule.end_date else None,
+                schedule.timezone,
+                1 if schedule.is_active else 0,
+                schedule.schedule_version,
+                schedule.confirmed_at_utc.isoformat(),
+            ),
+        )
 
     def upsert_reminder_event(self, event: ReminderEvent) -> None:
         with self._conn:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -38,6 +39,7 @@ from caresaar.feature.caregiver.presenter import (
 from caresaar.feature.medicines.presenter import MedicinesPresenter
 from caresaar.feature.prescriptionreview.presenter import (
     CandidateDecision,
+    EditableMedicationCandidate,
     PrescriptionReviewPresenter,
 )
 from caresaar.feature.recording.presenter import RecordingPresenter
@@ -515,7 +517,9 @@ class CaresaarDesktopShell:
             ).pack(anchor="w")
             return
 
-        for cand in rev.state.candidates:
+        collect_edits: list[Callable[[], None]] = []
+
+        def candidate_editor(cand: EditableMedicationCandidate) -> None:
             summary = f"{cand.name} ({cand.strength or 'strength ?'}, {cand.formulation or 'form ?'})"
             quote = " | ".join(cand.source_quotes) or "No source quotation"
             tk.Label(
@@ -529,24 +533,58 @@ class CaresaarDesktopShell:
                 padx=10,
                 pady=8,
             ).pack(fill=tk.X, pady=4)
-            tk.Button(
-                card,
-                text=f"Accept '{cand.name}'",
-                command=partial(
-                    rev.edit_candidate,
+            fields = tk.Frame(card, bg=DEFAULT_THEME.bg_card)
+            fields.pack(fill=tk.X)
+            entries: dict[str, tk.StringVar] = {}
+            for row, (key, label, value) in enumerate((
+                ("name", "Medicine", cand.name),
+                ("strength", "Strength", cand.strength),
+                ("formulation", "Form", cand.formulation),
+                ("dose", "Dose", cand.dose_instruction),
+                ("frequency", "Frequency (e.g. once_daily)", cand.frequency),
+                ("times", "Times (HH:MM, comma-separated)", ", ".join(cand.local_times)),
+                ("food", "Food (e.g. after_food or any)", cand.food_instruction),
+                ("start", "Start date (YYYY-MM-DD)", cand.start_date),
+                ("end", "Last day (YYYY-MM-DD)", cand.end_date),
+            )):
+                entry = tk.StringVar(value=value or "")
+                entries[key] = entry
+                tk.Label(fields, text=label).grid(row=row, column=0, sticky="w")
+                tk.Entry(fields, textvariable=entry).grid(row=row, column=1, sticky="ew")
+            fields.columnconfigure(1, weight=1)
+            decision = tk.StringVar(value=cand.decision.value)
+
+            def collect() -> None:
+                values = {key: entry.get().strip() for key, entry in entries.items()}
+                rev.edit_candidate(
                     cand.id,
-                    decision=CandidateDecision.ACCEPTED,
-                ),
-            ).pack(anchor="w", pady=(0, 6))
+                    name=values["name"], strength=values["strength"], formulation=values["formulation"],
+                    dose_instruction=values["dose"], frequency=values["frequency"],
+                    local_times=[t.strip() for t in values["times"].split(",")] if values["times"] else [],
+                    food_instruction=values["food"], start_date=values["start"], end_date=values["end"],
+                    decision=CandidateDecision(decision.get()),
+                )
+
+            collect_edits.append(collect)
+            for value in (CandidateDecision.ACCEPTED, CandidateDecision.REJECTED):
+                tk.Radiobutton(card, text=value.value.title(), variable=decision, value=value.value).pack(
+                    anchor="w"
+                )
+
+        for cand in rev.state.candidates:
+            candidate_editor(cand)
 
         feedback = tk.StringVar(value=rev.state.error_message or "")
 
         def confirm() -> None:
+            for collect in collect_edits:
+                collect()
             patient = self.controller.db.get_primary_patient()
             res = rev.confirm_and_activate(
                 confirmed_by=patient.display_name if patient else "Caregiver",
+                timezone_name=patient.timezone if patient else "Asia/Kolkata",
             )
-            feedback.set("Confirmed locally and synced." if res else (rev.state.error_message or "Blocked"))
+            feedback.set("Approved schedule saved on this device." if res else (rev.state.error_message or "Blocked"))
 
         tk.Button(
             card,

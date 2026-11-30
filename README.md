@@ -69,7 +69,13 @@ After signing in and saving a profile, open **Record Consultation**. Confirm con
 
 To reopen a transcript, choose **Saved transcripts** on the home screen and tap the consultation date. The list includes earlier successfully transcribed and manually saved consultations for the signed-in patient.
 
-Live transcription requires the Google Cloud Speech-to-Text API enabled for the backend project, `GOOGLE_CLOUD_PROJECT_ID`, and `GOOGLE_APPLICATION_CREDENTIALS` pointing to a backend-only credentials file. For local testing, `gcloud auth application-default login` creates an Application Default Credentials file. Set its quota project with `gcloud auth application-default set-quota-project PROJECT_ID` if needed. Use a dedicated service account for shared deployments. The recorder uses Hindi or English based on the app language. **Enter transcript manually** is available when speech-to-text is unavailable. Android passes the `consultation_id` to the optional `on_transcript_reviewed` callback on `AndroidConsultationView` after the user saves and continues. Provide this callback when connecting the prescription review screen.
+Live transcription requires the Google Cloud Speech-to-Text API enabled for the backend project, `GOOGLE_CLOUD_PROJECT_ID`, and `GOOGLE_APPLICATION_CREDENTIALS` pointing to a backend-only credentials file. For local testing, `gcloud auth application-default login` creates an Application Default Credentials file. Set its quota project with `gcloud auth application-default set-quota-project PROJECT_ID` if needed. Use a dedicated service account for shared deployments. The recorder uses Hindi or English based on the app language. **Enter transcript manually** is available when speech-to-text is unavailable.
+
+### Android prescription review handoff
+
+After saving or reopening a transcript, tap **Review Medicines**. The Android shell opens `prescription_review_route(consultation_id)` using the signed-in account's private SQLite database. Tap **Extract medicine instructions** to call the configured LLM, then review the source quotes and approve the schedule when the instructions are clear.
+
+The reminder integration can pass an async `on_schedules_saved(schedule_ids)` handler to `show_home`. The handler receives a tuple of schedule IDs only after the approval response and the SQLite transaction succeed. The approval screen supports fixed daily times and requires the user to review a start date and inclusive last day. It can fill the last day from an explicitly extracted duration once the user enters a start date.
 
 ## Database migrations
 

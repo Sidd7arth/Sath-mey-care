@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from pydantic import ValidationError
+
 from caresaar.core.error.errors import ClientError
 from caresaar.core.network.api_client import (
     CaresaarApiClient,
@@ -50,5 +52,10 @@ class MedicinesPresenter:
             self.state = MedicineEnrichmentState(
                 provider_status="unavailable",
                 error_message=exc.message,
+            )
+        except ValidationError:
+            self.state = MedicineEnrichmentState(
+                provider_status="unavailable",
+                error_message="The medicine lookup response could not be read.",
             )
         return self.state

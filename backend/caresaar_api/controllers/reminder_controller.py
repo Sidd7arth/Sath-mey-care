@@ -8,13 +8,13 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 
+from caresaar_api.controllers.prescription_controller import to_schedule_summary
 from caresaar_api.middleware.auth import AuthenticatedActor
 from caresaar_api.repositories.consultation_repo import (
     BackendStateRepository,
     ReminderEventRecord,
 )
 from caresaar_api.schemas.contracts import ReminderEventSyncRequest, ReminderStatus
-from caresaar_api.schemas.prescriptions import ActiveScheduleSummary
 from caresaar_api.schemas.reminders import (
     PatientScheduleResponse,
     ReminderEventSyncResponse,
@@ -69,24 +69,7 @@ class ReminderController:
         schedules = self._repo.list_active_schedules_for_patient(patient_id, actor.user_id)
         return PatientScheduleResponse(
             patient_id=UUID(patient_id),
-            schedules=[
-                ActiveScheduleSummary(
-                    id=UUID(s.id),
-                    medication_id=UUID(s.medication_id),
-                    name=s.name,
-                    strength=s.strength,
-                    formulation=s.formulation,
-                    dose_instruction=s.dose_instruction,
-                    frequency=s.frequency,
-                    local_times=list(s.local_times),
-                    food_instruction=s.food_instruction,
-                    timezone=s.timezone,
-                    is_active=s.is_active,
-                    schedule_version=s.schedule_version,
-                    confirmed_at=s.confirmed_at,
-                )
-                for s in schedules
-            ],
+            schedules=[to_schedule_summary(s) for s in schedules],
         )
 
     async def sync_reminder_events(

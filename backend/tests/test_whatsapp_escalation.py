@@ -101,8 +101,12 @@ def _create_confirmed_schedule(client: TestClient, headers: dict[str, str]) -> t
                     "name": "Metformin",
                     "strength": "500 mg",
                     "formulation": "tablet",
+                    "dose_instruction": "1 tablet",
                     "frequency": "once_daily",
                     "local_times": ["20:30"],
+                    "food_instruction": "any",
+                    "start_date": "2026-11-30",
+                    "end_date": "2026-12-02",
                     "timezone": "Asia/Kolkata",
                 }
             ],

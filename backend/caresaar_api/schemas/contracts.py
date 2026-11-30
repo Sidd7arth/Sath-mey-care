@@ -9,10 +9,10 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
-WALL_CLOCK_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+WALL_CLOCK_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
 class LanguageCode(str, Enum):
@@ -149,26 +149,48 @@ class ExtractionPayload(StrictModel):
     global_warnings: list[str] = Field(default_factory=list)
 
 
-class ConfirmedMedicationScheduleInput(StrictModel):
-    medication_id: UUID | None = None
-    name: str = Field(..., min_length=1, max_length=200)
-    strength: str | None = None
-    formulation: str | None = None
-    dose_instruction: str | None = None
-    frequency: str = Field(..., min_length=1, max_length=64)
-    local_times: list[str] = Field(..., min_length=1)
-    food_instruction: str | None = None
-    start_date: date | None = None
-    end_date: date | None = None
-    timezone: str = "Asia/Kolkata"
+DailyFrequency = Literal["daily", "once_daily", "twice_daily", "three_times_daily", "four_times_daily"]
+ConfirmedFoodInstruction = Literal["before_food", "after_food", "with_food", "any"]
+
+
+class FixedDailyTiming(StrictModel):
+    frequency: DailyFrequency
+    local_times: list[str] = Field(min_length=1)
 
     @field_validator("local_times")
     @classmethod
     def _check_local_times(cls, values: list[str]) -> list[str]:
         for t in values:
-            if not WALL_CLOCK_RE.match(t):
-                raise ValueError(f"Wall-clock time must be HH:MM (24h): {t}")
+            if not WALL_CLOCK_RE.fullmatch(t):
+                raise ValueError("Wall-clock time must be HH:MM (24h).")
+        if len(set(values)) != len(values):
+            raise ValueError("Reminder times must be distinct.")
         return values
+
+    @model_validator(mode="after")
+    def _check_frequency(self) -> FixedDailyTiming:
+        count = {"once_daily": 1, "twice_daily": 2, "three_times_daily": 3, "four_times_daily": 4}
+        if self.frequency in count and len(self.local_times) != count[self.frequency]:
+            raise ValueError("The number of reminder times must match the daily frequency.")
+        return self
+
+
+class ConfirmedMedicationScheduleInput(FixedDailyTiming):
+    medication_id: UUID | None = None
+    name: str = Field(min_length=1, max_length=200)
+    strength: str = Field(min_length=1)
+    formulation: str = Field(min_length=1)
+    dose_instruction: str = Field(min_length=1)
+    food_instruction: ConfirmedFoodInstruction
+    start_date: date
+    end_date: date
+    timezone: str = "Asia/Kolkata"
+
+    @model_validator(mode="after")
+    def _check_dates(self) -> ConfirmedMedicationScheduleInput:
+        if self.end_date < self.start_date:
+            raise ValueError("The end date must be on or after the start date.")
+        return self
 
     @field_validator("timezone")
     @classmethod
@@ -179,6 +201,13 @@ class ConfirmedMedicationScheduleInput(StrictModel):
 class PrescriptionConfirmRequest(StrictModel):
     confirmed_by: str = Field(..., min_length=1, max_length=120)
     medications: list[ConfirmedMedicationScheduleInput] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _check_candidate_ids(self) -> PrescriptionConfirmRequest:
+        ids = [item.medication_id for item in self.medications if item.medication_id is not None]
+        if len(ids) != len(set(ids)):
+            raise ValueError("A medication candidate may only be approved once.")
+        return self
 
 
 class MedicationSearchRequest(StrictModel):

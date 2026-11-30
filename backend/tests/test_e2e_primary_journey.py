@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import struct
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -69,6 +69,7 @@ class _FakePlayback:
 
 class _E2ELlm:
     async def extract(self, data: ExtractionInput) -> RawExtractionResult:
+        assert "do din" in data.transcript_text
         return RawExtractionResult(
             raw_payload={
                 "schema_version": "1.0",
@@ -78,15 +79,15 @@ class _E2ELlm:
                         "name": "Metformin",
                         "strength": "500 mg",
                         "formulation": "tablet",
-                        "dose_instruction": "1 tablet",
+                        "dose_instruction": None,
                         "frequency": "once_daily",
                         "times": ["20:30"],
                         "food_instruction": "after_food",
-                        "duration_days": None,
+                        "duration_days": 2,
                         "source_quotes": ["Metformin 500 mg tablet raat ko khane ke baad"],
                         "confidence": 0.93,
                         "needs_review": True,
-                        "missing_fields": ["duration_days"],
+                        "missing_fields": ["dose_instruction"],
                     }
                 ],
                 "appointments": [],
@@ -354,15 +355,20 @@ def test_full_end_to_end_journey_ack_and_unconfirmed_escalation(tmp_path: Path) 
         tr_presenter.apply_remote_transcript(transcript)
         edited = tr_presenter.save_edited_transcript(
             transcript.consultation_id,
-            "Metformin 500 mg tablet raat ko khane ke baad leni hai.",
+            "Metformin 500 mg tablet raat ko khane ke baad 20:30 par do din leni hai.",
         )
         assert edited.edited_by_user is True
+        stored = app.state.repo.get_consultation_for_actor(transcript.consultation_id, "e2e-user-1")
+        assert stored.original_transcript_text == transcript.transcript_text
+        assert stored.transcript_text == edited.transcript_text
 
         # 4. Extract + enrich + human review & confirm
         rev_presenter = PrescriptionReviewPresenter(api, db)
         rev_state = rev_presenter.run_extraction(transcript.consultation_id)
         assert len(rev_state.candidates) == 1
         assert rev_state.candidates[0].needs_review is True
+        assert rev_state.candidates[0].duration_days == 2
+        assert rev_state.candidates[0].source_quotes == ["Metformin 500 mg tablet raat ko khane ke baad"]
 
         med_presenter = MedicinesPresenter(api)
         med_search = med_presenter.search("Metformin", "500 mg", "tablet")
@@ -370,16 +376,31 @@ def test_full_end_to_end_journey_ack_and_unconfirmed_escalation(tmp_path: Path) 
         assert len(med_search.candidates) == 1
 
         cand_id = rev_state.candidates[0].id
-        rev_presenter.edit_candidate(cand_id, decision=CandidateDecision.ACCEPTED)
+        rev_presenter.edit_candidate(
+            cand_id, start_date="2026-11-30", end_date="2026-12-01",
+            decision=CandidateDecision.ACCEPTED,
+        )
+        assert rev_presenter.confirm_and_activate(confirmed_by="Ananya Sharma") is None
+        assert db.list_active_schedules(remote_patient.id) == []
+        rev_presenter.edit_candidate(cand_id, dose_instruction="1 tablet")
         confirm_res = rev_presenter.confirm_and_activate(confirmed_by="Ananya Sharma")
         assert confirm_res is not None
         sched_id = confirm_res.schedules[0].id
+        [local_schedule] = db.list_active_schedules(remote_patient.id)
+        assert local_schedule.id == sched_id
+        assert local_schedule.local_times == ("20:30",)
+        assert local_schedule.start_date == date(2026, 11, 30)
+        assert local_schedule.end_date == date(2026, 12, 1)
 
-        # 5. Schedule 2 days of local alarms + prefetch offline TTS
+        # 5. Schedule through the approved last day + prefetch offline TTS
         alarms = LocalAlarmCoordinator(db, InMemoryAlarmBackend())
         start_utc = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
-        events = alarms.schedule_for_patient(remote_patient.id, from_utc=start_utc, horizon_days=2)
-        assert len(events) == 2
+        events = alarms.schedule_for_patient(remote_patient.id, from_utc=start_utc, horizon_days=6)
+        assert [event.scheduled_local_time for event in events] == [
+            "2026-11-30T20:30:00+05:30", "2026-12-01T20:30:00+05:30",
+        ]
+        payload = db.get_reminder_payload(events[0].id)
+        assert payload is not None and payload["dose_instruction"] == "1 tablet"
 
         playback = _FakePlayback()
         audio_mgr = OfflineReminderAudioManager(db, tmp_path / "tts", playback_backend=playback)

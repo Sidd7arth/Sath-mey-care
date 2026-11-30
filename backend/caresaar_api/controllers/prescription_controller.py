@@ -13,7 +13,12 @@ from caresaar_api.repositories.consultation_repo import (
     ConfirmedScheduleRecord,
     PrescriptionExtractionRecord,
 )
-from caresaar_api.schemas.contracts import PrescriptionConfirmRequest, ReviewStatus, StrictModel
+from caresaar_api.schemas.contracts import (
+    ConfirmedFoodInstruction,
+    FixedDailyTiming,
+    PrescriptionConfirmRequest,
+    ReviewStatus,
+)
 from caresaar_api.schemas.prescriptions import (
     ActiveScheduleSummary,
     ExtractedMedicationCandidateResponse,
@@ -26,10 +31,8 @@ from caresaar_api.services.extraction.llm_adapter import LlmProviderError
 logger = logging.getLogger("caresaar_api.prescriptions")
 
 
-class ScheduleEditRequest(StrictModel):
-    frequency: str
-    local_times: list[str]
-    food_instruction: str | None = None
+class ScheduleEditRequest(FixedDailyTiming):
+    food_instruction: ConfirmedFoodInstruction | None = None
 
 
 def _to_extraction_response(rec: PrescriptionExtractionRecord) -> ExtractionResponse:
@@ -70,7 +73,7 @@ def _to_extraction_response(rec: PrescriptionExtractionRecord) -> ExtractionResp
     )
 
 
-def _to_schedule_summary(rec: ConfirmedScheduleRecord) -> ActiveScheduleSummary:
+def to_schedule_summary(rec: ConfirmedScheduleRecord) -> ActiveScheduleSummary:
     return ActiveScheduleSummary(
         id=UUID(rec.id),
         medication_id=UUID(rec.medication_id),
@@ -81,6 +84,8 @@ def _to_schedule_summary(rec: ConfirmedScheduleRecord) -> ActiveScheduleSummary:
         frequency=rec.frequency,
         local_times=list(rec.local_times),
         food_instruction=rec.food_instruction,
+        start_date=rec.start_date,
+        end_date=rec.end_date,
         timezone=rec.timezone,
         is_active=rec.is_active,
         schedule_version=rec.schedule_version,
@@ -105,6 +110,14 @@ class PrescriptionController:
         actor: AuthenticatedActor,
     ) -> ExtractionResponse:
         consult = self._repo.get_consultation_for_actor(consultation_id, actor.user_id)
+        try:
+            existing = self._repo.get_extraction_for_consultation(consultation_id, actor.user_id)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_404_NOT_FOUND:
+                raise
+        else:
+            if existing.status == "CONFIRMED":
+                return _to_extraction_response(existing)
         if not consult.transcript_text or not consult.transcript_text.strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -183,7 +196,7 @@ class PrescriptionController:
             status=rx_status,
             confirmed_by=body.confirmed_by,
             confirmed_at=confirmed_at,
-            schedules=[_to_schedule_summary(s) for s in schedules],
+            schedules=[to_schedule_summary(s) for s in schedules],
         )
 
     def edit_schedule(
@@ -199,4 +212,4 @@ class PrescriptionController:
             local_times=body.local_times,
             food_instruction=body.food_instruction,
         )
-        return _to_schedule_summary(updated)
+        return to_schedule_summary(updated)
