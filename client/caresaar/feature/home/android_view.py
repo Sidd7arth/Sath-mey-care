@@ -17,8 +17,8 @@ from flet_secure_storage import SecureStorage  # type: ignore[import-untyped]
 from caresaar.audio.recording.android_recorder import AndroidWavRecorder
 from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient, RemoteTranscript
+from caresaar.core.ui.android import THEME, android_theme, body, button, heading, panel, status
 from caresaar.core.ui.strings import get_strings
-from caresaar.core.ui.theme import DEFAULT_THEME
 from caresaar.data.local.database import LocalDatabase
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
 from caresaar.feature.medicines.presenter import MedicinesPresenter
@@ -37,10 +37,9 @@ from caresaar.scheduling.alarm.android import AndroidAlarmService
 
 
 async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None = None) -> None:
-    theme = DEFAULT_THEME
     page.theme_mode = ft.ThemeMode.LIGHT
-    page.theme = ft.Theme(color_scheme_seed=theme.accent)
-    page.bgcolor = theme.bg_primary
+    page.theme = android_theme()
+    page.bgcolor = THEME.bg_primary
     page.padding = 0
 
     origin = load_backend_origin()
@@ -69,167 +68,115 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
     reminders: AndroidPatientReminders | None = None
     offline_database: Path | None = None
     content = ft.Column(
-        spacing=20,
+        spacing=22,
         scroll=ft.ScrollMode.AUTO,
         horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
     )
-    email = ft.TextField(keyboard_type=ft.KeyboardType.EMAIL, max_length=254)
+    email = ft.TextField(
+        keyboard_type=ft.KeyboardType.EMAIL, max_length=254,
+        autocorrect=False, enable_suggestions=False,
+    )
     password = ft.TextField(password=True, can_reveal_password=True, max_length=256)
     confirm_password = ft.TextField(password=True, can_reveal_password=True, max_length=256)
     name = ft.TextField(max_length=120, capitalization=ft.TextCapitalization.WORDS)
 
     def render() -> None:
-        if reminders is not None:
-            content.controls = [reminders.control]
-            page.update()
-            return
-        if review_view is not None:
-            content.controls = [review_view.control]
-            page.update()
-            return
-        if consultation is not None:
-            content.controls = [consultation.control]
-            page.update()
-            return
-        if history is not None:
-            content.controls = [history.control]
-            page.update()
-            return
         strings = get_strings(language)
-        title = strings["app_title"]
-        page.title = title
+        page.title = strings["app_title"]
+        page.locale_configuration = ft.LocaleConfiguration(
+            supported_locales=[ft.Locale("en", "IN"), ft.Locale("hi", "IN")],
+            current_locale=ft.Locale(language, "IN"),
+        )
+        for view in (reminders, review_view, consultation, history):
+            if view is not None:
+                content.controls = [view.control]
+                page.update()
+                return
+
         content.controls = [
-            ft.Text(title, size=28, weight=ft.FontWeight.BOLD, color=theme.fg_primary),
-            ft.OutlinedButton(
-                "हिन्दी" if language == "en" else "English",
-                height=theme.button_min_height_px,
-                disabled=busy,
-                on_click=change_language,
-            ),
+            ft.Row(
+                [
+                    ft.Text(strings["app_name"], size=22, weight=ft.FontWeight.W_600,
+                            color=THEME.accent, expand=True),
+                    button("हिन्दी" if language == "en" else "English", change_language, disabled=busy),
+                ],
+                spacing=12,
+            )
         ]
         if restoring_session:
-            content.controls.append(ft.Text(strings["restoring_sign_in"], size=18))
+            content.controls.append(status(strings["restoring_sign_in"]))
             page.update()
             return
         signed_in = bool(setup and setup.signed_in)
         if setting_up:
+            account_action = "create_account" if creating_account else "sign_in"
+            screen_title = "set_up_profile" if signed_in else account_action
+            content.controls.append(heading(strings[screen_title]))
             if setup is None:
                 message = "local_data_unavailable" if origin else "sign_in_unavailable"
-                content.controls.append(ft.Text(strings[message], size=18, color=theme.error_fg))
+                content.controls.append(status(strings[message], error=True))
             else:
-                account_action = "create_account" if creating_account else "sign_in"
-                heading = "set_up_profile" if signed_in else account_action
-                content.controls.append(ft.Text(strings[heading], size=22, weight=ft.FontWeight.BOLD))
                 email.label = strings["email_label"]
                 password.label = strings["password_label"]
                 confirm_password.label = strings["confirm_password"]
                 name.label = strings["patient_name_label"]
                 for field in (email, password, confirm_password, name):
                     field.disabled = busy
-                content.controls.extend([name] if signed_in else [email, password])
+                form: list[ft.Control] = [name] if signed_in else [email, password]
                 if creating_account and not signed_in:
-                    content.controls.append(confirm_password)
+                    form.append(confirm_password)
+                if notice:
+                    form.insert(0, status(strings[notice]))
+                if feedback:
+                    form.append(status(strings[feedback], error=True))
                 submit_label = "save_profile" if signed_in else account_action
-                content.controls.append(
-                    ft.FilledButton(
-                        strings["working"] if busy else strings[submit_label],
-                        height=theme.button_min_height_px,
-                        disabled=busy,
-                        on_click=submit,
-                    )
-                )
+                if busy:
+                    form.append(status(strings["working"]))
+                form.append(button(strings[submit_label], submit, primary=True, disabled=busy))
+                content.controls.append(panel(form))
                 if not signed_in:
                     switch_label = "back_to_sign_in" if creating_account else "create_account"
-                    content.controls.append(
-                        ft.OutlinedButton(
-                            strings[switch_label],
-                            height=theme.button_min_height_px,
-                            disabled=busy,
-                            on_click=switch_account_mode,
-                        )
-                    )
+                    content.controls.append(button(strings[switch_label], switch_account_mode, disabled=busy))
         else:
             profile = summary.patient if summary else None
-            details: list[ft.Control] = [
-                ft.Text(strings["nav_home"], size=22, weight=ft.FontWeight.BOLD),
-                ft.Text(profile.display_name if profile else strings["no_local_profile"], size=18),
-            ]
-            if summary is not None:
-                schedule_count = summary.active_schedule_count
-                details.append(
-                    ft.Text(
-                        strings["local_schedule_count"].format(count=schedule_count)
-                        if schedule_count
-                        else strings["no_approved_schedules"],
-                        size=18,
-                        color=theme.fg_muted,
-                    )
+            content.controls.append(heading(strings["care_routine"]))
+            if profile and summary:
+                count = summary.active_schedule_count
+                schedule_message = (
+                    strings["local_schedule_count"].format(count=count)
+                    if count else strings["no_approved_schedules"]
                 )
-            if signed_in and profile:
-                details.append(ft.OutlinedButton(
-                    "Sync caregiver alerts" if language == "en" else "देखभालकर्ता अलर्ट जाँचें",
-                    on_click=sync_alerts, disabled=busy, height=theme.button_min_height_px,
-                ))
-                if alert_status:
-                    details.append(ft.Text(alert_status, size=20))
-            content.controls.append(
-                ft.Container(
-                    content=ft.Column(controls=details, spacing=12),
-                    padding=20,
-                    bgcolor=theme.bg_card,
-                    border_radius=16,
-                )
-            )
-            if not signed_in:
-                if retry_restore:
-                    content.controls.append(ft.FilledButton(
-                        strings["retry_saved_sign_in"], height=theme.button_min_height_px,
-                        on_click=restore_sign_in,
-                    ))
-                content.controls.append(
-                    ft.FilledButton(
-                        strings["set_up_profile"],
-                        height=theme.button_min_height_px,
-                        on_click=open_setup,
-                    )
-                )
-            elif profile is not None:
                 content.controls.extend([
-                    ft.FilledButton(
-                        strings["nav_recording"],
-                        height=theme.button_min_height_px,
-                        on_click=open_consultation,
-                    ),
-                    ft.OutlinedButton(
-                        strings["saved_transcripts"],
-                        height=theme.button_min_height_px,
-                        on_click=open_history,
-                    ),
+                    body(profile.display_name),
+                    panel([heading(strings["medicine_schedules"], level=2), body(schedule_message)]),
                 ])
-            if profile is not None and native_alarms is not None:
-                content.controls.append(ft.OutlinedButton(
-                    strings["nav_reminder"], height=theme.button_min_height_px, on_click=open_reminders,
-                ))
-        if notice:
-            content.controls.append(
-                ft.Semantics(content=ft.Text(strings[notice], size=18), live_region=True)
-            )
-        if feedback:
-            content.controls.append(
-                ft.Semantics(
-                    content=ft.Text(strings[feedback], size=18, color=theme.error_fg),
-                    live_region=True,
-                )
-            )
+                if signed_in:
+                    content.controls.extend([
+                        button(strings["nav_recording"], open_consultation, primary=True, disabled=busy),
+                        button(strings["saved_transcripts"], open_history, disabled=busy),
+                    ])
+                if native_alarms is not None:
+                    content.controls.append(button(strings["nav_reminder"], open_reminders, disabled=busy))
+                if signed_in:
+                    content.controls.append(button(strings["sync_caregiver_alerts"], sync_alerts, disabled=busy))
+                    if alert_status:
+                        content.controls.append(status(alert_status))
+            if not signed_in or profile is None:
+                actions: list[ft.Control] = []
+                if profile is None:
+                    actions.append(body(strings["no_local_profile"]))
+                if retry_restore:
+                    actions.append(button(strings["retry_saved_sign_in"], restore_sign_in, disabled=busy))
+                label = "set_up_profile" if signed_in else "sign_in"
+                actions.append(button(strings[label], open_setup, primary=True, disabled=busy))
+                content.controls.append(panel(actions))
+            if notice:
+                content.controls.append(status(strings[notice]))
+            if feedback:
+                content.controls.append(status(strings[feedback], error=True))
         if signed_in or offline_database is not None or setting_up:
-            content.controls.append(
-                ft.OutlinedButton(
-                    strings["sign_out" if signed_in or offline_database is not None else "back"],
-                    height=theme.button_min_height_px,
-                    disabled=busy,
-                    on_click=back_or_sign_out,
-                )
-            )
+            label = "sign_out" if signed_in or offline_database is not None else "back"
+            content.controls.append(button(strings[label], back_or_sign_out, disabled=busy))
         page.update()
 
     async def sync_alerts() -> None:
@@ -557,7 +504,7 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
                 summary = None
         finally:
             busy = False
-            render()
+            apply_route(page.route)
 
     async def back_or_sign_out() -> None:
         nonlocal busy, setting_up, creating_account, feedback, notice, retry_restore, summary, alert_status
@@ -588,11 +535,21 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
         alert_status = None
         render()
 
+    name.on_submit = submit
+    confirm_password.on_submit = submit
     page.on_app_lifecycle_state_change = on_lifecycle
     page.on_route_change = route_changed
     if page.platform == ft.PagePlatform.ANDROID and not page.web:
         native_alarms = AndroidAlarmService(on_notification_tap=notification_tap)
-    page.add(ft.SafeArea(content, expand=True, minimum_padding=24))
+    page.add(ft.SafeArea(
+        ft.Container(
+            content=ft.Container(content=content, width=600),
+            alignment=ft.Alignment.TOP_CENTER,
+            expand=True,
+        ),
+        expand=True,
+        minimum_padding=ft.Padding(left=18, top=16, right=18, bottom=24),
+    ))
     render()
     await restore_sign_in()
     apply_route(page.route)

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date
+from collections.abc import Iterator
+from datetime import date, time
 
 import flet as ft
 import httpx
@@ -150,6 +151,11 @@ def test_android_review_passes_saved_ids_after_explicit_approval(
     extraction.medications.append(extraction.medications[0].model_copy(update={"id": "med-2"}))
     approved_ids: list[tuple[str, ...]] = []
     calls: list[str] = []
+    dialogs: list[ft.DialogControl] = []
+
+    class Page:
+        def show_dialog(self, dialog: ft.DialogControl) -> None:
+            dialogs.append(dialog)
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
@@ -189,10 +195,19 @@ def test_android_review_passes_saved_ids_after_explicit_approval(
         assert [row.id for row in db.list_active_schedules(patient.id)] == list(ids)
         approved_ids.append(ids)
 
-    async def click(column: ft.Column, label: str) -> None:
-        [button] = [control for control in column.controls
+    def walk(control: ft.Control) -> Iterator[ft.Control]:
+        yield control
+        if isinstance(control, ft.Column):
+            for child in control.controls:
+                yield from walk(child)
+        if isinstance(control, (ft.Container, ft.Semantics)) and control.content is not None:
+            yield from walk(control.content)
+
+    async def click(screen: ft.Control, label: str) -> None:
+        [button] = [control for control in walk(screen)
                     if isinstance(control, (ft.FilledButton, ft.OutlinedButton))
                     and control.content == HI[label]]
+        assert button.min_height is not None and button.min_height >= 48
         assert button.on_click is not None
         await button.on_click()  # type: ignore[call-arg]
 
@@ -200,42 +215,48 @@ def test_android_review_passes_saved_ids_after_explicit_approval(
         api = CaresaarApiClient(transport=httpx.MockTransport(handler))
         review = PrescriptionReviewPresenter(api, db)
         view = PrescriptionReviewView("c-1", patient, "hi", review, MedicinesPresenter(api), back, saved)
-        form = view.control.controls[1]
-        assert isinstance(form, ft.Column)
+        [form] = [control for control in view.control.controls if isinstance(control, ft.Column)]
         await click(form, "extract")
         first, second = form.controls[:2]
         assert isinstance(first, ft.Container) and isinstance(first.content, ft.Column)
         assert isinstance(second, ft.Container) and isinstance(second.content, ft.Column)
         assert any(isinstance(control, ft.Text) and control.value == "Bukhar aane par Dolo 650 mg"
-                   for control in first.content.controls)
-        await click(first.content, "lookup")
-        [details] = [control for control in first.content.controls if isinstance(control, ft.Column)]
-        [lookup_result] = details.controls
-        assert isinstance(lookup_result, ft.Column)
-        status, placeholder = lookup_result.controls
-        assert isinstance(status, ft.Text) and status.value == HI["lookup_not_configured"]
-        assert isinstance(placeholder, ft.Container) and isinstance(placeholder.content, ft.Text)
-        assert placeholder.content.value == HI["no_image"]
-        for control in first.content.controls:
-            if isinstance(control, ft.TextField):
-                values = {HI["dose_instruction"]: "1 tablet", HI["times"]: "09:00",
-                          HI["start_date"]: "2026-11-30"}
-                if control.label in values:
-                    control.value = values[control.label]
+                   for control in walk(first))
+        await click(first, "lookup")
+        text = {control.value for control in walk(first) if isinstance(control, ft.Text)}
+        assert HI["lookup_not_configured"] in text
+        assert HI["no_image"] in text
+        for control in walk(first):
+            if isinstance(control, ft.TextField) and control.label == HI["dose_instruction"]:
+                control.value = "1 tablet"
             if isinstance(control, ft.Dropdown) and control.label == HI["frequency"]:
                 control.value = "once_daily"
-        await click(first.content, "use_duration")
-        await click(first.content, "include")
+        await click(first, "add_time")
+        time_picker = dialogs.pop()
+        assert isinstance(time_picker, ft.TimePicker) and time_picker.on_change is not None
+        time_picker.value = time(9)
+        await time_picker.on_change()  # type: ignore[call-arg]
+        await click(first, "pick_start_date")
+        date_picker = dialogs.pop()
+        assert isinstance(date_picker, ft.DatePicker) and date_picker.on_change is not None
+        date_picker.value = date(2026, 11, 30)
+        await date_picker.on_change()  # type: ignore[call-arg]
+        await click(first, "use_duration")
+        await click(first, "include")
+        assert any(isinstance(control, ft.Text) and control.visible and control.value == (
+            "1 tablet • 09:00\n2026-11-30 से 2026-12-01 तक"
+        ) for control in first.content.controls)
         await click(form, "approve")
         assert calls == ["/api/v1/consultations/c-1/extract", "/api/v1/medications/search"]
         assert not approved_ids
 
-        await click(second.content, "reject")
+        await click(second, "reject")
         await click(form, "approve")
         assert calls[-1] == "/api/v1/prescriptions/rx-1/confirm"
         assert approved_ids == [("sched-1",)]
 
     monkeypatch.setattr(ft.Column, "update", update)
+    monkeypatch.setattr(ft.Column, "page", property(lambda _control: Page()))
     try:
         asyncio.run(exercise())
     finally:

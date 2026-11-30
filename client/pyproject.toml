@@ -33,7 +33,7 @@ include = ["caresaar*"]
 [tool.flet]
 product = "Caresaar"
 bundle_id = "org.caresaar.companion"
-build_number = 6
+build_number = 7
 
 [tool.flet.app]
 exclude = ["tests", "credentials.json", "caresaar.egg-info", "android-alarm"]

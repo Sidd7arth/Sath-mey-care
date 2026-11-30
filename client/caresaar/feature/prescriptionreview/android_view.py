@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from sqlite3 import Error as SQLiteError
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import flet as ft
 
 from caresaar.core.error.errors import ClientError
-from caresaar.core.ui.theme import DEFAULT_THEME
+from caresaar.core.ui.android import THEME, body, button, heading, panel, status
 from caresaar.domain.model.models import PatientProfile
 from caresaar.feature.medicines.android_view import medicine_details
 from caresaar.feature.medicines.presenter import MedicinesPresenter
@@ -49,51 +50,54 @@ class PrescriptionReviewView:
         self._review = review
         self._medicines = medicines
         self._strings = HI if language == "hi" else EN
+        self._locale = ft.Locale(language, "IN")
         self._on_schedules_saved = on_schedules_saved
         self._collect_edits: list[Callable[[], None]] = []
         self.busy = False
         self._form = ft.Column(spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
-        self._feedback = ft.Text(size=17, color=DEFAULT_THEME.error_fg)
-        self._progress = ft.Text(size=18, visible=False)
-        self._back = ft.OutlinedButton(
-            self._strings["back"], height=DEFAULT_THEME.button_min_height_px, on_click=on_back
+        self._feedback = ft.Text(size=18, color=THEME.error_fg)
+        self._feedback_notice = ft.Semantics(
+            content=ft.Container(
+                content=self._feedback, bgcolor=THEME.error_bg, border_radius=10, padding=12,
+            ),
+            live_region=True,
+            visible=False,
         )
+        self._progress = ft.Text(size=18, color=THEME.fg_primary, visible=False)
+        self._back = button(self._strings["back"], on_back)
         self.control = ft.Column(
             controls=[
-                ft.Text(self._strings["title"], size=28, weight=ft.FontWeight.BOLD),
+                self._back,
+                heading(self._strings["title"]),
+                body(self._strings["review_intro"], muted=True),
                 self._form,
                 ft.Semantics(content=self._progress, live_region=True),
-                ft.Semantics(content=self._feedback, live_region=True),
-                self._back,
+                self._feedback_notice,
             ],
             spacing=16,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
         self._render_form()
 
-    def _button(self, label: str, action: Callable[[], Awaitable[None]]) -> ft.Button:
-        return ft.FilledButton(
-            self._strings[label], height=DEFAULT_THEME.button_min_height_px, on_click=action
-        )
-
     def _render_form(self) -> None:
         state = self._review.state
         strings = self._strings
         self._collect_edits.clear()
         if state.is_confirmed:
-            self._form.controls = [ft.Text(strings["already_approved"], size=18)]
+            self._form.controls = [status(strings["already_approved"])]
         elif not state.prescription_id:
-            self._form.controls = [self._button("extract", self._extract)]
+            self._form.controls = [button(strings["extract"], self._extract, primary=True)]
         elif not state.candidates:
-            self._form.controls = [ft.Text(strings["no_medicines"], size=18)]
+            self._form.controls = [status(strings["no_medicines"])]
         else:
             self._form.controls = [
                 self._candidate_card(candidate) for candidate in state.candidates
             ]
-            self._form.controls.extend([
-                ft.Text(strings["timezone"].format(timezone=self._patient.timezone), size=17),
-                self._button("approve", self._approve),
-            ])
+            self._form.controls.append(panel([
+                heading(strings["approval_heading"], level=2),
+                body(strings["timezone"].format(timezone=self._patient.timezone), muted=True),
+                button(strings["approve"], self._approve, primary=True),
+            ]))
 
     def _set_busy(self, label: str | None) -> None:
         self.busy = label is not None
@@ -101,6 +105,7 @@ class PrescriptionReviewView:
         self._back.disabled = self.busy
         self._progress.visible = self.busy
         self._progress.value = self._strings[label] if label else ""
+        self._feedback_notice.visible = bool(self._feedback.value)
         self.control.update()
 
     def _show_review_error(self) -> None:
@@ -136,12 +141,12 @@ class PrescriptionReviewView:
             )
             if result is None:
                 if self._review.awaiting_local_save:
-                    self._form.controls = [self._button("retry_save", self._approve)]
+                    self._form.controls = [button(self._strings["retry_save"], self._approve, primary=True)]
                     self._collect_edits.clear()
                 self._show_review_error()
                 return
 
-            self._form.controls = [ft.Text(self._strings["saved"], size=20)]
+            self._form.controls = [status(self._strings["saved"])]
             self._collect_edits.clear()
             try:
                 await self._on_schedules_saved(tuple(schedule.id for schedule in result.schedules))
@@ -156,7 +161,12 @@ class PrescriptionReviewView:
             key: ft.TextField(label=strings[key], value=getattr(candidate, key) or "", text_size=18)
             for key in ("name", "strength", "formulation", "dose_instruction", "start_date", "end_date")
         }
-        times = ft.TextField(label=strings["times"], value=", ".join(candidate.local_times), text_size=18)
+        for key in ("start_date", "end_date"):
+            fields[key].hint_text = "YYYY-MM-DD"
+        times = ft.TextField(
+            label=strings["times"], value=", ".join(candidate.local_times),
+            hint_text="08:00, 20:00", text_size=18,
+        )
         frequency = ft.Dropdown(
             label=strings["frequency"],
             value=candidate.frequency if candidate.frequency in DAILY_FREQUENCIES else None,
@@ -169,9 +179,13 @@ class PrescriptionReviewView:
             options=[ft.DropdownOption(key, strings[key]) for key in FOOD_INSTRUCTIONS],
             text_size=18,
         )
-        details = ft.Column()
-        decision = ft.Text(size=18, weight=ft.FontWeight.BOLD)
-        issue = ft.Text(size=17, color=DEFAULT_THEME.error_fg)
+        details = ft.Column(visible=False)
+        decision = ft.Text(size=18, weight=ft.FontWeight.W_600, color=THEME.accent)
+        issue = ft.Text(size=18, color=THEME.error_fg, visible=False)
+        summary = body("", muted=True)
+        summary.visible = False
+        editor = ft.Column(spacing=16, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        title = heading(candidate.name or strings["name"], level=2)
 
         def collect() -> None:
             wall_times = (times.value or "").strip()
@@ -190,22 +204,53 @@ class PrescriptionReviewView:
             )
             decision.value = strings[candidate.decision.value]
             issues = candidate.schedule_issues() if candidate.decision == CandidateDecision.ACCEPTED else []
+            issue.visible = bool(issues)
             issue.value = (
                 strings["complete_fields"].format(fields=", ".join(strings[key] for key in issues))
                 if issues else ""
             )
+            for key in ("name", "strength", "formulation", "dose_instruction"):
+                fields[key].error = strings["required_field"] if key in issues else None
+            frequency.error_text = strings["required_field"] if "frequency" in issues else None
+            food.error_text = strings["required_field"] if "food_instruction" in issues else None
+            times.error = strings["required_field"] if "times" in issues else None
+            summary.visible = not editor.visible and candidate.decision == CandidateDecision.ACCEPTED
+            if summary.visible:
+                summary.value = strings["schedule_summary"].format(
+                    dose=candidate.dose_instruction,
+                    times=", ".join(candidate.local_times),
+                    start=candidate.start_date,
+                    end=candidate.end_date,
+                )
+            if not editor.visible and isinstance(title.content, ft.Text):
+                title.content.value = candidate.name or strings["name"]
 
         self._collect_edits.append(collect)
 
         async def include() -> None:
             self._review.edit_candidate(candidate.id, decision=CandidateDecision.ACCEPTED)
             collect()
+            if not issue.visible:
+                editor.visible = False
+                edit.visible = True
+                collect()
             self.control.update()
 
         async def reject() -> None:
             self._review.edit_candidate(candidate.id, decision=CandidateDecision.REJECTED)
+            editor.visible = False
+            edit.visible = True
             collect()
             self.control.update()
+
+        async def reopen() -> None:
+            editor.visible = True
+            edit.visible = False
+            collect()
+            self.control.update()
+
+        edit = button(strings["edit_medicine"], reopen)
+        edit.visible = False
 
         async def lookup() -> None:
             if self.busy:
@@ -222,12 +267,14 @@ class PrescriptionReviewView:
             try:
                 result = await asyncio.to_thread(self._medicines.search, name, strength or None, form or None)
                 details.controls = [medicine_details(result, strings)]
+                details.visible = True
             finally:
                 self._set_busy(None)
 
         async def clear_lookup() -> None:
             if details.controls:
                 details.controls.clear()
+                details.visible = False
                 details.update()
 
         for key in ("name", "strength", "formulation"):
@@ -248,38 +295,100 @@ class PrescriptionReviewView:
                 fields["start_date"].error = strings["invalid_start_date"]
             self.control.update()
 
-        controls: list[ft.Control] = [
-            ft.Text(candidate.name or strings["name"], size=22, weight=ft.FontWeight.BOLD),
-            ft.Text(strings["source_quotes"], size=17, weight=ft.FontWeight.BOLD),
+        async def pick_date(key: str, label: str) -> None:
+            field = fields[key]
+            current = (field.value or "").strip()
+            try:
+                selected = date.fromisoformat(current)
+            except ValueError:
+                selected = None
+            today = datetime.now(ZoneInfo(self._patient.timezone)).date()
+            picker = ft.DatePicker(
+                value=selected,
+                first_date=min(date(1900, 1, 1), selected or today),
+                last_date=max(date(2100, 12, 31), selected or today),
+                current_date=today,
+                locale=self._locale,
+                help_text=strings[label], cancel_text=strings["cancel"], confirm_text=strings["use_date"],
+            )
+
+            async def date_selected() -> None:
+                value = picker.value
+                if value is not None:
+                    field.value = (value.date() if isinstance(value, datetime) else value).isoformat()
+                    field.error = None
+                    collect()
+                    self.control.update()
+
+            picker.on_change = date_selected
+            self.control.page.show_dialog(picker)
+
+        async def pick_start_date() -> None:
+            await pick_date("start_date", "pick_start_date")
+
+        async def pick_end_date() -> None:
+            await pick_date("end_date", "pick_end_date")
+
+        async def add_time() -> None:
+            picker = ft.TimePicker(
+                locale=self._locale, hour_format=ft.TimePickerHourFormat.H24,
+                help_text=strings["add_time"], cancel_text=strings["cancel"], confirm_text=strings["use_time"],
+            )
+
+            async def time_selected() -> None:
+                if picker.value is None:
+                    return
+                selected = picker.value.strftime("%H:%M")
+                existing = [value.strip() for value in (times.value or "").split(",") if value.strip()]
+                times.value = ", ".join(dict.fromkeys([*existing, selected]))
+                collect()
+                self.control.update()
+
+            picker.on_change = time_selected
+            self.control.page.show_dialog(picker)
+
+        source: list[ft.Control] = [
+            heading(strings["source_quotes"], level=3),
             *[ft.Text(quote, size=18, selectable=True) for quote in candidate.source_quotes],
         ]
         if not candidate.source_quotes:
-            controls.append(ft.Text(strings["no_quote"], size=17))
-        if candidate.needs_review:
-            controls.append(ft.Text(strings["needs_review"], size=17, weight=ft.FontWeight.BOLD))
-        if candidate.missing_fields:
-            missing = ", ".join(strings.get(key, key) for key in candidate.missing_fields)
-            controls.append(ft.Text(f"{strings['unclear']}\n{missing}", size=17))
+            source.append(body(strings["no_quote"]))
         if candidate.confidence is not None:
-            controls.append(ft.Text(strings["confidence"].format(value=candidate.confidence), size=16))
+            source.append(body(strings["confidence"].format(value=candidate.confidence), muted=True))
+        editor.controls.append(ft.Container(
+            content=ft.Column(source, spacing=8), bgcolor=THEME.bg_sidebar, padding=14, border_radius=10,
+        ))
+        if candidate.needs_review:
+            message = strings["needs_review"]
+            if candidate.missing_fields:
+                missing = ", ".join(strings.get(key, key) for key in candidate.missing_fields)
+                message = f"{message}\n{strings['unclear']}\n{missing}"
+            editor.controls.append(ft.Container(
+                content=ft.Text(message, size=18, color=THEME.warning_fg),
+                bgcolor=THEME.warning_bg, border_radius=10, padding=12,
+            ))
+        editor.controls.extend([
+            heading(strings["medicine_fields"], level=3),
+            fields["name"], fields["strength"], fields["formulation"], fields["dose_instruction"], food,
+            button(strings["lookup"], lookup), details,
+            ft.Divider(), heading(strings["reminder_fields"], level=3),
+        ])
         if candidate.frequency and candidate.frequency not in DAILY_FREQUENCIES:
-            message = strings["unsupported_frequency"].format(value=candidate.frequency)
-            controls.append(ft.Text(message, size=17))
-        controls.extend([fields["name"], fields["strength"], fields["formulation"],
-                         self._button("lookup", lookup), details, fields["dose_instruction"],
-                         frequency, times, food, fields["start_date"], fields["end_date"]])
+            editor.controls.append(body(strings["unsupported_frequency"].format(value=candidate.frequency)))
+        editor.controls.extend([
+            frequency, times, body(strings["time_format"], muted=True), button(strings["add_time"], add_time),
+            fields["start_date"], button(strings["pick_start_date"], pick_start_date),
+            fields["end_date"], button(strings["pick_end_date"], pick_end_date),
+        ])
         if candidate.duration_days is not None:
-            controls.extend([
-                ft.Text(strings["duration"].format(days=candidate.duration_days), size=17),
-                self._button("use_duration", use_duration),
+            editor.controls.extend([
+                body(strings["duration"].format(days=candidate.duration_days), muted=True),
+                button(strings["use_duration"], use_duration),
             ])
         decision.value = strings[candidate.decision.value]
-        controls.extend([self._button("include", include), ft.OutlinedButton(
-            strings["reject"], height=DEFAULT_THEME.button_min_height_px, on_click=reject
-        ), decision, issue])
-        return ft.Container(
-            content=ft.Column(controls=controls, spacing=10, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
-            padding=16,
-            border_radius=16,
-            bgcolor=DEFAULT_THEME.bg_card,
-        )
+        editor.controls.extend([
+            ft.Semantics(content=issue, live_region=True),
+            button(strings["include"], include, primary=True),
+            button(strings["reject"], reject),
+        ])
+        return panel([title, ft.Semantics(content=decision, live_region=True), summary, editor, edit])

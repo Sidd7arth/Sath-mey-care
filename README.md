@@ -48,7 +48,7 @@ Run the desktop client shell:
 
 ## Android foundation
 
-The Android home screen opens in English or Hindi. Use **Set up profile** to sign in or create a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Android secure storage holds the refresh token, which the app exchanges and rotates when it opens. **Sign out** clears the saved sign-in on the device.
+The Android home screen opens in English or Hindi. Use **Sign in** to open the account screen, then choose **Create account** if you need a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Android secure storage holds the refresh token, which the app exchanges and rotates when it opens. **Sign out** clears the saved sign-in on the device.
 
 For account access, configure the backend with `AUTH_MODE=supabase`, `SUPABASE_URL`, and `SUPABASE_PUBLISHABLE_KEY`, then expose it over HTTPS. Supply its public HTTPS origin in `client/assets/backend-url.txt` before building the APK. The file is gitignored and should contain only the origin, such as `https://care.example.com`. The app shows an unavailable state when the origin is absent. Enable email sign-up in Supabase Auth to allow first-time users to register.
 
@@ -61,7 +61,7 @@ From the repository root on Linux, install the Android build extra and build a t
 .venv/bin/flet build apk client --arch arm64-v8a --python-version 3.12
 ```
 
-Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The APK is written to `client/build/apk/caresaar.apk`. To test on a USB-debugging-enabled phone, run `adb devices`, then `adb install -r client/build/apk/caresaar.apk`. Open **Caresaar** and choose **Set up profile**. With a configured backend, sign in, save the profile, and verify that the same profile appears after signing out and back in.
+Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The APK is written to `client/build/apk/caresaar.apk`. To test on a USB-debugging-enabled phone, run `adb devices`, then `adb install -r client/build/apk/caresaar.apk`. Open **Caresaar** and choose **Sign in**. With a configured backend, sign in, save the profile, and verify that the same profile appears after signing out and back in.
 
 On WSL, Windows `adb.exe` can install the APK on a phone connected to Windows. Use the APK's Windows path from `wslpath -w client/build/apk/caresaar.apk`.
 
@@ -113,6 +113,8 @@ Use **Set up test caregiver** on an approved DEMO occurrence to register a test 
 The phone queues an unconfirmed occurrence in private SQLite after the usual 15-minute grace and two 15-minute retry intervals. A snoozed occurrence uses the new reminder time plus the 15-minute grace. The DEMO evaluates the deadline while open and on reopening or syncing. With a configured backend the DEMO also tries foreground sync at the deadline or on Android resume. Enable airplane mode, let the deadline pass, reconnect and tap **Sync caregiver alert** to retry. The backend checks the authorized patient, active schedule, primary caregiver and recorded opt-in. It reserves one notification attempt before calling Meta. The screen reports missing prerequisites, an uncertain submission, or the latest provider status. Tap sync again to refresh the status. Acknowledging before reconnect suppresses the queued escalation.
 
 Use an approved Meta template describing an unconfirmed reminder, with two body parameters for the reminder label and scheduled time. The backend requires a sender ID, an access token and the template name. Status callbacks require the Meta app secret and a subscribed HTTPS webhook. The integration tests use a test clock, isolated databases and a mocked provider. Android background upload and physical airplane-mode delivery require device verification.
+
+On a phone, check sign-in and medicine review at a large Android font size and with TalkBack. Verify that the English and Hindi screens scroll, controls and errors are announced, and the date and time pickers work with both languages.
 
 ## Database migrations
 

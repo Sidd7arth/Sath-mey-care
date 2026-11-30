@@ -3,6 +3,7 @@
 import asyncio
 import json
 import wave
+from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from inspect import signature
@@ -136,6 +137,7 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
     consultation_id = "240cda52-947c-494e-ad80-ddb7e4873a86"
     timestamp = "2026-11-30T09:00:00Z"
     persisted: dict[str, str] = {}
+    online = True
 
     async def store(key: str, value: str) -> None:
         persisted[key] = value
@@ -150,6 +152,8 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
                   remove=AsyncMock(side_effect=remove))
 
     def backend(request: httpx.Request) -> httpx.Response:
+        if not online:
+            raise httpx.ConnectError("Offline", request=request)
         path = request.url.path
         if path == "/api/v1/auth/sign-in":
             return httpx.Response(200, json={
@@ -186,45 +190,72 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
     monkeypatch.setenv("FLET_APP_STORAGE_DATA", str(tmp_path))
     monkeypatch.setattr(home, "SecureStorage", lambda: secure)
     monkeypatch.setattr(home, "CaresaarApiClient", api_factory)
+    alarms = Mock(spec=AndroidAlarmService)
+    alarms.take_notification_tap.return_value = None
+    monkeypatch.setattr(home, "AndroidAlarmService", lambda **_: alarms)
 
-    async def tap(controls: list[ft.Control], label: str) -> None:
-        button = next(item for item in controls if isinstance(item, (ft.FilledButton, ft.OutlinedButton)) and item.content == label)
-        assert button.on_click is not None
+    def visible_controls(root: ft.Control) -> Iterator[ft.Control]:
+        if not root.visible:
+            return
+        yield root
+        if isinstance(root, (ft.Column, ft.Row)):
+            for child in root.controls:
+                yield from visible_controls(child)
+        elif isinstance(root, (ft.SafeArea, ft.Container, ft.Semantics)) and root.content is not None:
+            yield from visible_controls(root.content)
+
+    async def tap(root: ft.Control, label: str) -> None:
+        [button] = [item for item in visible_controls(root)
+                    if isinstance(item, (ft.FilledButton, ft.OutlinedButton)) and item.content == label]
+        assert button.on_click is not None and not button.disabled
         if signature(button.on_click).parameters:
             await button.on_click(ft.Event(control=button, name="click"))
         else:
             await button.on_click()
 
     async def run() -> None:
+        nonlocal online
         first_page = Mock(spec=ft.Page)
         await home.show_home(first_page)
-        first = first_page.add.call_args.args[0].content
-        await tap(first.controls, "Set up profile")
-        email, password = [item for item in first.controls if isinstance(item, ft.TextField)]
+        first_page.add.assert_called_once()
+        first = first_page.add.call_args.args[0]
+        await tap(first, "हिन्दी")
+        assert first_page.locale_configuration.current_locale.language_code == "hi"
+        await tap(first, "English")
+        await tap(first, "Sign in")
+        email, password = [item for item in visible_controls(first) if isinstance(item, ft.TextField)]
         email.value = "test@example.test"
         password.value = "synthetic-password"
-        await tap(first.controls, "Sign in")
+        await tap(first, "Sign in")
         assert [json.loads(value)["refresh_token"] for value in persisted.values()] == ["test-refresh"]
 
         new_page = Mock(spec=ft.Page)
+        new_page.platform = ft.PagePlatform.ANDROID
+        new_page.web = False
+        online = False
         await home.show_home(new_page)
-        reopened = new_page.add.call_args.args[0].content
+        new_page.add.assert_called_once()
+        reopened = new_page.add.call_args.args[0]
+        await tap(reopened, "Medicine Reminder")
+        assert any(isinstance(item, ft.Text) and item.value == "No upcoming reminders from your approved schedules."
+                   for item in visible_controls(reopened))
+        await tap(reopened, "Back")
+        online = True
+        await tap(reopened, "Restore sign-in")
         assert [json.loads(value)["refresh_token"] for value in persisted.values()] == ["new-refresh"]
-        await tap(reopened.controls, "Saved transcripts")
-        await tap(reopened.controls[0].controls, "30/11/2026, 14:30:00")
-        editor = reopened.controls[0]
-        text = next(item for item in editor.controls if isinstance(item, ft.TextField))
+        await tap(reopened, "Saved transcripts")
+        await tap(reopened, "30/11/2026, 14:30:00")
+        [text] = [item for item in visible_controls(reopened) if isinstance(item, ft.TextField)]
         assert text.value == "Saved synthetic transcript"
-        await tap(editor.controls, "Review Medicines")
-        review = reopened.controls[0]
+        await tap(reopened, "Review Medicines")
         assert any(
             isinstance(item, ft.FilledButton) and item.content == "Find medicines in transcript"
-            for item in review.controls[1].controls
+            for item in visible_controls(reopened)
         )
-        await tap(review.controls, "Back to home")
-        await tap(editor.controls, "Done")
-        await tap(reopened.controls[0].controls, "Back")
-        await tap(reopened.controls, "Sign out")
+        await tap(reopened, "Back")
+        await tap(reopened, "Done")
+        await tap(reopened, "Back")
+        await tap(reopened, "Sign out")
         assert not persisted
 
     asyncio.run(run())

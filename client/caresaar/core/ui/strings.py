@@ -9,6 +9,9 @@ Lang = Literal["en", "hi"]
 STRINGS: dict[Lang, dict[str, str]] = {
     "en": {
         "app_title": "Caresaar Care Companion",
+        "app_name": "Caresaar",
+        "care_routine": "Your care routine",
+        "medicine_schedules": "Medicine schedules",
         "nav_onboarding": "Profile & Caregiver",
         "nav_home": "Home",
         "nav_recording": "Record Consultation",
@@ -17,6 +20,7 @@ STRINGS: dict[Lang, dict[str, str]] = {
         "nav_medicines": "My Medicines",
         "nav_reminder": "Medicine Reminder",
         "nav_caregiver": "Caregiver Alerts",
+        "sync_caregiver_alerts": "Sync caregiver alerts",
         "no_local_profile": "Sign in to see your care routine.",
         "no_approved_schedules": "No approved medicine schedules saved on this phone.",
         "local_schedule_count": "Approved schedules on this phone: {count}",
@@ -110,6 +114,9 @@ STRINGS: dict[Lang, dict[str, str]] = {
     },
     "hi": {
         "app_title": "केयरसार साथी",
+        "app_name": "केयरसार",
+        "care_routine": "आपकी देखभाल की दिनचर्या",
+        "medicine_schedules": "दवा की समय-सारणी",
         "nav_onboarding": "प्रोफ़ाइल और देखभालकर्ता",
         "nav_home": "मुख्य स्क्रीन",
         "nav_recording": "परामर्श रिकॉर्ड करें",
@@ -118,6 +125,7 @@ STRINGS: dict[Lang, dict[str, str]] = {
         "nav_medicines": "मेरी दवाइयाँ",
         "nav_reminder": "दवाई रिमाइंडर",
         "nav_caregiver": "केयरगिवर अलर्ट",
+        "sync_caregiver_alerts": "देखभालकर्ता अलर्ट जाँचें",
         "no_local_profile": "अपनी देखभाल की दिनचर्या देखने के लिए साइन इन करें।",
         "no_approved_schedules": "इस फ़ोन पर दवा लेने का कोई स्वीकृत समय सहेजा नहीं गया है।",
         "local_schedule_count": "इस फ़ोन पर स्वीकृत दवा अनुसूचियाँ: {count}",
