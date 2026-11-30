@@ -40,6 +40,7 @@ class WhatsAppTestResponse(BaseModel):
 
 
 class NotificationAttemptResponse(BaseModel):
+    mocked: bool = False
     id: UUID
     reminder_event_id: UUID
     channel: str

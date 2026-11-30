@@ -11,6 +11,7 @@ credentials.json
 *.jks
 *.key
 client/assets/backend-url.txt
+client/assets/reminder-demo.txt
 
 # Local consultation audio & runtime state
 *.m4a

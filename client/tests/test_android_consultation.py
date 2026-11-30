@@ -3,7 +3,8 @@
 import asyncio
 import json
 import wave
-from datetime import UTC, datetime
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from inspect import signature
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -16,8 +17,12 @@ from flet_audio_recorder import AudioEncoder, AudioRecorder
 from caresaar.audio.recording.android_recorder import AndroidWavRecorder
 from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient, RemoteTranscript
+from caresaar.data.local.database import LocalDatabase
+from caresaar.domain.model.models import ConfirmedMedication, MedicationSchedule, PatientProfile
 from caresaar.feature.home import android_view as home
 from caresaar.feature.recording.android_view import AndroidConsultationView
+from caresaar.feature.reminders.patient_view import AndroidPatientReminders
+from caresaar.scheduling.alarm.android import AndroidAlarmService
 
 
 def _native_recorder() -> Mock:
@@ -199,20 +204,59 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
         email.value = "test@example.test"
         password.value = "synthetic-password"
         await tap(first.controls, "Sign in")
-        assert list(persisted.values()) == ["test-refresh"]
+        assert [json.loads(value)["refresh_token"] for value in persisted.values()] == ["test-refresh"]
 
         new_page = Mock(spec=ft.Page)
         await home.show_home(new_page)
         reopened = new_page.add.call_args.args[0].content
-        assert list(persisted.values()) == ["new-refresh"]
+        assert [json.loads(value)["refresh_token"] for value in persisted.values()] == ["new-refresh"]
         await tap(reopened.controls, "Saved transcripts")
         await tap(reopened.controls[0].controls, "30/11/2026, 14:30:00")
         editor = reopened.controls[0]
         text = next(item for item in editor.controls if isinstance(item, ft.TextField))
         assert text.value == "Saved synthetic transcript"
+        await tap(editor.controls, "Review Medicines")
+        review = reopened.controls[0]
+        assert any(
+            isinstance(item, ft.FilledButton) and item.content == "Find medicines in transcript"
+            for item in review.controls[1].controls
+        )
+        await tap(review.controls, "Back to home")
         await tap(editor.controls, "Done")
         await tap(reopened.controls[0].controls, "Back")
         await tap(reopened.controls, "Sign out")
         assert not persisted
+
+    asyncio.run(run())
+
+
+def test_android_alarm_handoff_reads_only_approved_occurrences(tmp_path: Path) -> None:
+    async def run() -> None:
+        path = tmp_path / "caresaar_local.db"
+        patient = PatientProfile("synthetic-patient", "Synthetic profile", timezone="UTC")
+        with closing(LocalDatabase(path)) as db:
+            db.upsert_patient(patient)
+
+        native = Mock(spec=AndroidAlarmService)
+        page = Mock(spec=ft.Page)
+        view = AndroidPatientReminders(page, native, path, patient, "en", Mock())
+        assert await view.schedule() == []
+        native.reconcile.assert_not_called()
+
+        due = datetime.now(UTC) + timedelta(minutes=10)
+        with closing(LocalDatabase(path)) as db:
+            db.save_confirmed_medication_and_schedule(
+                ConfirmedMedication("synthetic-medicine", patient.id, "synthetic-rx", "Practice medicine"),
+                MedicationSchedule(
+                    "synthetic-schedule", "synthetic-medicine", patient.id, "daily",
+                    (due.strftime("%H:%M"),), start_date=due.date(), end_date=due.date(), timezone="UTC",
+                ),
+            )
+        first = await view.schedule()
+        assert len(first) == 1
+        native.reconcile.assert_awaited_once()
+        assert native.reconcile.call_args.args[0] == first[0]
+        assert native.reconcile.call_args.args[1] == path
+        assert [item.id for item in await view.schedule()] == [first[0].id]
 
     asyncio.run(run())

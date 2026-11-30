@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 from typing import Any
 from uuid import UUID, uuid4
@@ -82,6 +85,7 @@ class CaregiverController:
         attempts = self._repo.list_notification_attempts_for_patient(patient_id, actor.user_id)
         return [
             NotificationAttemptResponse(
+                mocked=a.mocked,
                 id=UUID(a.id),
                 reminder_event_id=UUID(a.reminder_event_id),
                 channel=a.channel,
@@ -113,6 +117,9 @@ class CaregiverController:
                 detail="Register a primary caregiver before testing WhatsApp.",
             )
 
+        if caregiver.whatsapp_opt_in_at is None:
+            raise HTTPException(409, "WhatsApp opt-in is missing for the primary caregiver.")
+
         accepted, msg_id, err_code, err_msg = await self._escalation.send_dev_test_message(
             phone_e164=caregiver.phone_e164,
             task_label=body.task_label,
@@ -122,7 +129,7 @@ class CaregiverController:
         if not accepted:
             code = (
                 status.HTTP_503_SERVICE_UNAVAILABLE
-                if err_code == "whatsapp_unconfigured"
+                if err_code and err_code.startswith("whatsapp_missing_")
                 else status.HTTP_502_BAD_GATEWAY
             )
             raise HTTPException(
@@ -144,7 +151,19 @@ class CaregiverController:
             )
         return challenge
 
-    def process_webhook(self, payload: dict[str, Any]) -> WhatsAppWebhookAck:
+    def process_webhook(self, body: bytes, signature: str | None) -> WhatsAppWebhookAck:
+        secret = self._settings.whatsapp_app_secret
+        if not secret:
+            raise HTTPException(503, "WhatsApp webhook signing secret is unavailable.")
+        expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        if not signature or not hmac.compare_digest(expected.encode(), signature.encode()):
+            raise HTTPException(403, "Invalid WhatsApp webhook signature.")
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeError):
+            raise HTTPException(422, "Invalid WhatsApp webhook body.") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(422, "Invalid WhatsApp webhook body.")
         entries = payload.get("entry", [])
         processed = 0
         details: list[dict[str, Any]] = []
@@ -154,15 +173,23 @@ class CaregiverController:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            for change in entry.get("changes", []):
+            changes = entry.get("changes")
+            if not isinstance(changes, list):
+                continue
+            for change in changes:
                 value = change.get("value", {}) if isinstance(change, dict) else {}
-                for st in value.get("statuses", []):
+                if not isinstance(value, dict) or not isinstance(value.get("statuses"), list):
+                    continue
+                for st in value["statuses"]:
                     if not isinstance(st, dict):
                         continue
                     msg_id = st.get("id")
                     st_val = st.get("status")
                     if isinstance(msg_id, str) and st_val in ("sent", "delivered", "read", "failed"):
-                        updated = self._repo.update_notification_delivery_status(msg_id, st_val)
+                        key = st.get("biz_opaque_callback_data")
+                        updated = self._repo.update_notification_delivery_status(
+                            msg_id, st_val, key if isinstance(key, str) else None
+                        )
                         if updated is not None:
                             processed += 1
                             details.append({"message_id": msg_id, "delivery_status": st_val})

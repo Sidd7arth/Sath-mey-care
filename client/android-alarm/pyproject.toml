@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "caresaar-android-alarm"
+version = "0.1.0"
+description = "Caresaar's Android AlarmManager bridge for Flet"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"flutter.caresaar_android_alarm" = ["**/*"]

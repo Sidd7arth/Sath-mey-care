@@ -297,7 +297,7 @@ def test_full_end_to_end_journey_ack_and_unconfirmed_escalation(tmp_path: Path) 
     )
     app = create_app(
         settings=settings,
-        repo=BackendStateRepository(tmp_path / "backend.db"),
+        repo=BackendStateRepository(tmp_path / "backend.db", reminder_clock=lambda: datetime(2026, 12, 3, tzinfo=UTC)),
         audio_storage=PrivateAudioStorage(tmp_path / "audio"),
         stt_provider=GoogleSttAdapter(
             settings, transport=httpx.MockTransport(stt_handler), access_token_override="t"
@@ -334,7 +334,8 @@ def test_full_end_to_end_journey_ack_and_unconfirmed_escalation(tmp_path: Path) 
         cg_state = cg_presenter.save_primary_caregiver(
             patient_id=remote_patient.id,
             display_name="Ananya Sharma",
-            phone_e164="+919876543210",
+            phone_e164="+12025550123",
+            whatsapp_opt_in=True,
         )
         assert cg_state.error_message is None
 
@@ -443,3 +444,100 @@ def test_full_end_to_end_journey_ack_and_unconfirmed_escalation(tmp_path: Path) 
         assert notifs[0].delivery_status is None
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    "action, opt_in, configured, calls, display",
+    [
+        ("snooze", True, True, 1, "Mocked · Alert submitted"),
+        ("taken_after_deadline", True, True, 0, "Medicine Taken recorded"),
+        ("pending", False, True, 0, "WhatsApp opt-in is missing"),
+        ("pending", True, False, 0, "Missing access token, sender ID, approved template"),
+    ],
+)
+def test_demo_overdue_offline_reconnect_and_replay(
+    tmp_path: Path, action: str, opt_in: bool, configured: bool, calls: int, display: str
+) -> None:
+    from contextlib import closing
+
+    from caresaar.feature.reminders.demo import DemoReminder, draft_due_time
+
+    clock = datetime(2026, 11, 28, 8, tzinfo=UTC)
+    due = draft_due_time(clock)
+    settings = Settings(
+        app_env="development",
+        auth_mode="dev_local",
+        whatsapp_access_token="fixture" if configured else "",
+        whatsapp_phone_number_id="fixture" if configured else "",
+        whatsapp_template_name="demo_unconfirmed" if configured else "",
+    )
+    send_count = 0
+
+    def meta(request: httpx.Request) -> httpx.Response:
+        nonlocal send_count
+        send_count += 1
+        payload = json.loads(request.content)
+        assert (
+            "unconfirmed" in payload["template"]["components"][0]["parameters"][0]["text"].lower()
+        )
+        return httpx.Response(200, json={"messages": [{"id": "mocked-provider-receipt"}]})
+
+    repo = BackendStateRepository(tmp_path / "remote.db", reminder_clock=lambda: clock)
+    app = create_app(
+        settings=settings,
+        repo=repo,
+        audio_storage=PrivateAudioStorage(tmp_path / "audio"),
+        whatsapp_provider=WhatsAppCloudAdapter(settings, httpx.MockTransport(meta)),
+    )
+    bridge = _TestClientBridgeTransport(TestClient(app))
+    online = True
+    sent_events = []
+
+    def link(request: httpx.Request) -> httpx.Response:
+        if not online:
+            raise httpx.ConnectError("offline", request=request)
+        if request.url.path.endswith("/reminder-events"):
+            sent_events.append(json.loads(request.content)["events"])
+        return bridge.handle_request(request)
+
+    api = CaresaarApiClient(transport=httpx.MockTransport(link))
+    with closing(DemoReminder(tmp_path)) as demo:
+        event = demo.approve(due, clock)
+        binding = demo.bind_alert(api)
+        if opt_in:
+            api.register_caregiver(
+                str(binding.patient_id), "DEMO caregiver", "+12025550123", whatsapp_opt_in_at=clock
+            )
+        else:
+            api.register_caregiver(str(binding.patient_id), "DEMO caregiver", "+12025550123")
+        online = False
+        if action == "snooze":
+            # Snooze just before the original deadline. It shifts from +45 to +60.
+            snoozed = demo.snooze(event.id, due + timedelta(minutes=44))
+            assert demo.evaluate_alert(due + timedelta(minutes=45)) == snoozed
+            clock = due + timedelta(minutes=60)
+        else:
+            assert demo.evaluate_alert(due + timedelta(minutes=44)) == event
+            clock = due + timedelta(minutes=45)
+        with pytest.raises(ClientError) as failure:
+            demo.sync_alert(api, now=clock)
+        assert failure.value.kind == ErrorKind.NETWORK_UNAVAILABLE
+        assert demo.occurrence().status == ReminderStatus.UNCONFIRMED
+        assert send_count == 0
+        if action == "taken_after_deadline":
+            demo.acknowledge(event.id, clock)
+    with closing(DemoReminder(tmp_path)) as reopened:
+        online = True
+        assert display in reopened.sync_alert(api, now=clock)
+        assert len(sent_events) == 1
+        attempts = api.list_notifications(str(binding.patient_id))
+        assert len(attempts) == (0 if action == "taken_after_deadline" else 1)
+        if calls:
+            assert attempts[0].mocked and attempts[0].request_status == "ACCEPTED"
+            assert attempts[0].delivery_status is None
+        replay = sent_events[0]
+        assert display in reopened.sync_alert(api, now=clock)
+        assert len(sent_events) == 1  # The handset outbox is empty.
+        api.sync_reminder_events(replay)  # Simulate losing a successful HTTP response.
+        assert api.list_notifications(str(binding.patient_id)) == attempts
+        assert send_count == calls

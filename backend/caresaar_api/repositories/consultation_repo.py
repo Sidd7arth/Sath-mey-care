@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 
@@ -25,6 +27,7 @@ from caresaar_api.schemas.contracts import (
     ReviewStatus,
     TranscriptionStatus,
 )
+from caresaar_api.schemas.reminders import DemoBinding
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,7 @@ class CaregiverRecord:
 
 @dataclass(frozen=True)
 class NotificationAttemptRecord:
+    mocked: bool
     id: str
     reminder_event_id: str
     channel: str
@@ -303,21 +307,36 @@ def _parse_dt_or_none(raw: str | None) -> datetime | None:
 class BackendStateRepository:
     """Thread-safe SQLite repository enforcing patient/caregiver authorization boundaries."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(self, db_path: str | Path = ":memory:", *, reminder_clock: Callable[[], datetime] | None = None) -> None:
+        self._reminder_clock = reminder_clock or (lambda: datetime.now(UTC))
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_BACKEND_SCHEMA)
-        columns = self._conn.execute("PRAGMA table_info(consultations)").fetchall()
-        if not any(column["name"] == "original_transcript_text" for column in columns):
-            self._conn.execute("ALTER TABLE consultations ADD COLUMN original_transcript_text TEXT")
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            columns = self._conn.execute("PRAGMA table_info(consultations)").fetchall()
+            if not any(column["name"] == "original_transcript_text" for column in columns):
+                self._conn.execute("ALTER TABLE consultations ADD COLUMN original_transcript_text TEXT")
             self._conn.execute(
-                "UPDATE consultations SET original_transcript_text = transcript_text "
-                "WHERE edited_by_user = 0"
+                """
+                UPDATE consultations SET original_transcript_text = COALESCE(
+                    (SELECT transcript_text FROM consultation_original_transcripts
+                     WHERE consultation_id = consultations.id),
+                    CASE WHEN edited_by_user = 0 AND length(trim(transcript_text)) > 0
+                        THEN transcript_text END
+                ) WHERE original_transcript_text IS NULL
+                """
             )
-        self._conn.commit()
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+                # Older registration code copied created_at into missing opt-in fields.
+                self._conn.execute("UPDATE caregivers SET whatsapp_opt_in_at=NULL WHERE whatsapp_opt_in_at=created_at")
+                self._conn.execute("PRAGMA user_version=1")
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+                self._conn.execute("ALTER TABLE notification_attempts ADD COLUMN mocked INTEGER NOT NULL DEFAULT 0")
+                self._conn.execute("PRAGMA user_version=2")
 
     def close(self) -> None:
         self._conn.close()
@@ -427,16 +446,7 @@ class BackendStateRepository:
         self, consultation_id: str, actor_user_id: str
     ) -> ConsultationRecord:
         row = self._conn.execute(
-            """
-            SELECT consultations.*,
-                COALESCE(original.transcript_text,
-                    CASE WHEN edited_by_user = 0 THEN consultations.transcript_text END
-                ) AS original_transcript_text
-            FROM consultations
-            LEFT JOIN consultation_original_transcripts AS original
-                ON original.consultation_id = consultations.id
-            WHERE consultations.id = ?
-            """,
+            "SELECT * FROM consultations WHERE id = ?",
             (consultation_id,),
         ).fetchone()
         if row is None:
@@ -509,14 +519,6 @@ class BackendStateRepository:
         self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
-            if transcription_status == TranscriptionStatus.SUCCEEDED and transcript_text:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO consultation_original_transcripts
-                    (consultation_id, transcript_text) VALUES (?, ?)
-                    """,
-                    (consultation_id, transcript_text),
-                )
             self._conn.execute(
                 """
                 UPDATE consultations
@@ -547,15 +549,6 @@ class BackendStateRepository:
         self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO consultation_original_transcripts
-                (consultation_id, transcript_text)
-                SELECT id, transcript_text FROM consultations
-                WHERE id = ? AND edited_by_user = 0 AND length(trim(transcript_text)) > 0
-                """,
-                (consultation_id,),
-            )
             self._conn.execute(
                 """
                 UPDATE consultations
@@ -1137,32 +1130,171 @@ class BackendStateRepository:
             ),
         )
 
+    def bind_demo_approval(
+        self,
+        namespace: UUID,
+        due_local: datetime,
+        approved_at: datetime,
+        actor: str,
+    ) -> DemoBinding:
+        """Mirror only the fixed, explicitly approved development fixture; create no contact."""
+        binding = DemoBinding(
+            patient_id=uuid5(namespace, "patient"),
+            schedule_id=uuid5(namespace, "schedule"),
+            event_id=uuid5(namespace, "event"),
+        )
+        patient, schedule = str(binding.patient_id), str(binding.schedule_id)
+        consult, rx, med = (
+            str(uuid5(namespace, name)) for name in ("consultation", "prescription", "medicine")
+        )
+        timestamp = approved_at.astimezone(UTC).isoformat()
+        day = due_local.date().isoformat()
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self._conn.execute(
+                "SELECT 1 FROM medication_schedules WHERE id=?", (schedule,)
+            ).fetchone():
+                self.get_schedule_for_actor(schedule, actor)
+                return binding
+            self._conn.execute(
+                """INSERT INTO patients (id, owner_user_id, display_name, preferred_language, timezone, created_at)
+                   VALUES (?, ?, 'DEMO', 'en', 'Asia/Kolkata', ?)""",
+                (patient, actor, timestamp),
+            )
+            self._conn.execute(
+                """INSERT INTO consultations (id, patient_id, language_hint, transcription_status, created_at, updated_at)
+                   VALUES (?, ?, 'en', 'UNAVAILABLE', ?, ?)""",
+                (consult, patient, timestamp, timestamp),
+            )
+            self._conn.execute(
+                """INSERT INTO prescriptions (id, patient_id, consultation_id, status, confirmed_by, confirmed_at, created_at, updated_at)
+                   VALUES (?, ?, ?, 'CONFIRMED', 'DEMO', ?, ?, ?)""",
+                (rx, patient, consult, timestamp, timestamp, timestamp),
+            )
+            self._conn.execute(
+                """INSERT INTO medications (id, patient_id, prescription_id, name, dose_instruction,
+                   source_quote, review_status, created_at, updated_at) VALUES (?, ?, ?, 'DEMO Medicine',
+                   'Practice reminder only. No medicine is needed.', 'DEMO', 'CONFIRMED', ?, ?)""",
+                (med, patient, rx, timestamp, timestamp),
+            )
+            self._conn.execute(
+                """INSERT INTO medication_schedules (id, medication_id, patient_id, prescription_id,
+                   frequency, local_times_json, start_date, end_date, timezone, is_active, confirmed_at,
+                   created_at, updated_at) VALUES (?, ?, ?, ?, 'once_daily', ?, ?, ?, 'Asia/Kolkata', 1, ?, ?, ?)""",
+                (
+                    schedule,
+                    med,
+                    patient,
+                    rx,
+                    json.dumps([due_local.strftime("%H:%M")]),
+                    day,
+                    day,
+                    timestamp,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            self._insert_audit_event(
+                patient_id=patient,
+                actor_id=actor,
+                entity_type="schedule",
+                entity_id=schedule,
+                action="demo_approval_mirrored",
+                before_data=None,
+                after_data={"schedule_version": 1},
+                created_at=approved_at,
+            )
+        return binding
+
     def sync_reminder_events(
         self,
         items: list[ReminderEventSyncItem],
         actor_user_id: str,
     ) -> list[ReminderEventRecord]:
         """Idempotently persist local reminder events with conflict protection."""
-        now = datetime.now(UTC)
+        now = self._reminder_clock()
         synced_ids: list[str] = []
-        for item in items:
-            self.assert_patient_access(str(item.patient_id), actor_user_id)
-            sched_exists = self._conn.execute(
-                "SELECT id FROM medication_schedules WHERE id = ? AND patient_id = ?",
-                (str(item.schedule_id), str(item.patient_id)),
-            ).fetchone()
-            if sched_exists is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Schedule referenced by reminder event not found.",
-                )
-
-            existing = self._conn.execute(
-                "SELECT * FROM reminder_events WHERE idempotency_key = ? OR id = ?",
-                (item.idempotency_key, str(item.event_id)),
-            ).fetchone()
-
-            with self._conn:
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for item in items:
+                self.assert_patient_access(str(item.patient_id), actor_user_id)
+                schedule = self.get_schedule_for_actor(str(item.schedule_id), actor_user_id)
+                if schedule.patient_id != str(item.patient_id):
+                    raise HTTPException(403, "Schedule does not belong to this patient.")
+                existing = self._conn.execute(
+                    """SELECT * FROM reminder_events WHERE idempotency_key = ? OR id = ?
+                       OR (schedule_id = ? AND julianday(scheduled_at_utc) = julianday(?))""",
+                    (
+                        item.idempotency_key,
+                        str(item.event_id),
+                        str(item.schedule_id),
+                        item.scheduled_at_utc.isoformat(),
+                    ),
+                ).fetchone()
+                if existing is not None and (
+                    existing["id"] != str(item.event_id)
+                    or existing["idempotency_key"] != item.idempotency_key
+                    or existing["patient_id"] != str(item.patient_id)
+                    or existing["schedule_id"] != str(item.schedule_id)
+                    or datetime.fromisoformat(existing["scheduled_at_utc"]) != item.scheduled_at_utc
+                ):
+                    raise HTTPException(
+                        409, "Reminder identity conflicts with the saved occurrence."
+                    )
+                if existing is not None and existing["status"] in ("ACKNOWLEDGED", "CANCELLED"):
+                    synced_ids.append(existing["id"])
+                    continue
+                if (
+                    existing
+                    and existing["status"] == "UNCONFIRMED"
+                    and item.status in (ReminderStatus.PENDING, ReminderStatus.SNOOZED)
+                ):
+                    synced_ids.append(existing["id"])
+                    continue
+                if item.status == ReminderStatus.SNOOZED and item.snoozed_until is None:
+                    raise HTTPException(422, "A snoozed reminder needs a new time.")
+                if item.snoozed_until is not None and item.snoozed_until <= item.scheduled_at_utc:
+                    raise HTTPException(422, "The snooze time must follow the original due time.")
+                prior_snooze = _parse_dt_or_none(existing["snoozed_until"]) if existing else None
+                if (
+                    existing
+                    and prior_snooze
+                    and (
+                        item.status == ReminderStatus.PENDING
+                        or (
+                            item.status == ReminderStatus.SNOOZED
+                            and (item.snoozed_until is None or item.snoozed_until <= prior_snooze)
+                        )
+                    )
+                ):
+                    synced_ids.append(existing["id"])
+                    continue
+                if item.status == ReminderStatus.UNCONFIRMED:
+                    local = item.scheduled_at_utc.astimezone(ZoneInfo(schedule.timezone))
+                    in_range = self._conn.execute(
+                        """SELECT 1 FROM medication_schedules WHERE id=? AND
+                           (start_date IS NULL OR start_date<=?) AND (end_date IS NULL OR end_date>=?)""",
+                        (schedule.id, local.date().isoformat(), local.date().isoformat()),
+                    ).fetchone()
+                    if (
+                        not schedule.is_active
+                        or not in_range
+                        or item.acknowledged_at is not None
+                        or local.strftime("%H:%M") not in schedule.local_times
+                    ):
+                        raise HTTPException(409, "Reminder does not match an active approved time.")
+                    anchor = max(
+                        (v for v in (prior_snooze, item.snoozed_until) if v is not None),
+                        default=None,
+                    )
+                    # Mirror the phone's default 15-minute grace and two 15-minute retries.
+                    deadline = (anchor + timedelta(minutes=15) if anchor else
+                                item.scheduled_at_utc + timedelta(minutes=45))
+                    if item.unconfirmed_at is None or min(now, item.unconfirmed_at) < deadline:
+                        if existing and prior_snooze and existing["status"] == "SNOOZED":
+                            synced_ids.append(existing["id"])
+                            continue
+                        raise HTTPException(409, "The reminder grace period has not elapsed.")
                 if existing is None:
                     self._conn.execute(
                         """
@@ -1177,7 +1309,7 @@ class BackendStateRepository:
                             str(item.patient_id),
                             str(item.schedule_id),
                             item.scheduled_at_utc.isoformat(),
-                            item.scheduled_local_time,
+                            item.scheduled_at_utc.astimezone(ZoneInfo(schedule.timezone)).isoformat(),
                             item.status.value,
                             _iso_or_none(item.acknowledged_at),
                             _iso_or_none(item.snoozed_until),
@@ -1192,12 +1324,6 @@ class BackendStateRepository:
                     )
                     synced_ids.append(str(item.event_id))
                 else:
-                    current_status = ReminderStatus(existing["status"])
-                    # Conflict rule: ACKNOWLEDGED cannot be reverted to PENDING/SNOOZED/UNCONFIRMED
-                    if current_status == ReminderStatus.ACKNOWLEDGED and item.status != ReminderStatus.ACKNOWLEDGED:
-                        synced_ids.append(str(existing["id"]))
-                        continue
-
                     next_escalation = existing["escalation_status"]
                     if item.status == ReminderStatus.ACKNOWLEDGED:
                         next_escalation = EscalationStatus.NONE.value
@@ -1280,7 +1406,7 @@ class BackendStateRepository:
                     body.display_name,
                     body.phone_e164,
                     1 if body.is_primary else 0,
-                    _iso_or_none(body.whatsapp_opt_in_at or now),
+                    _iso_or_none(body.whatsapp_opt_in_at),
                     now.isoformat(),
                 ),
             )
@@ -1294,9 +1420,8 @@ class BackendStateRepository:
                 after_data={"caregiver_id": cg_id, "is_primary": body.is_primary},
                 created_at=now,
             )
-        cg = self.get_primary_caregiver_internal(patient_id)
-        assert cg is not None
-        return cg
+        row = self._conn.execute("SELECT * FROM caregivers WHERE id=?", (cg_id,)).fetchone()
+        return self._row_to_caregiver(row)
 
     def get_primary_caregiver(
         self,
@@ -1317,6 +1442,10 @@ class BackendStateRepository:
         ).fetchone()
         if row is None:
             return None
+        return self._row_to_caregiver(row)
+
+    @staticmethod
+    def _row_to_caregiver(row: sqlite3.Row) -> CaregiverRecord:
         return CaregiverRecord(
             id=row["id"],
             patient_id=row["patient_id"],
@@ -1353,89 +1482,124 @@ class BackendStateRepository:
             return None
         return self._row_to_notification_attempt(row)
 
-    def record_notification_attempt(
-        self,
-        *,
-        reminder_event_id: str,
-        channel: str,
-        provider_message_id: str | None,
-        request_status: str,
-        error_code: str | None,
-        idempotency_key: str,
-    ) -> NotificationAttemptRecord:
-        now = datetime.now(UTC)
-        attempt_id = str(uuid4())
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO notification_attempts (
-                    id, reminder_event_id, channel, provider_message_id,
-                    request_status, delivery_status, attempted_at, error_code, idempotency_key
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
-                """,
-                (
-                    attempt_id,
-                    reminder_event_id,
-                    channel,
-                    provider_message_id,
-                    request_status,
-                    now.isoformat(),
-                    error_code,
-                    idempotency_key,
-                ),
-            )
-        found = self.get_notification_attempt_by_key(idempotency_key)
-        assert found is not None
-        return found
-
-    def update_event_escalation_status(
+    def claim_whatsapp_attempt(
         self,
         event_id: str,
-        escalation_status: EscalationStatus,
-    ) -> None:
+        key: str,
+        *,
+        mocked: bool,
+    ) -> tuple[NotificationAttemptRecord, CaregiverRecord | None] | None:
+        """Commit the unique reservation and consent decision before contacting Meta."""
         with self._conn:
-            self._conn.execute(
-                "UPDATE reminder_events SET escalation_status = ?, updated_at = ? WHERE id = ?",
-                (escalation_status.value, datetime.now(UTC).isoformat(), event_id),
+            self._conn.execute("BEGIN IMMEDIATE")
+            event = self.get_reminder_event_by_id(event_id)
+            if (
+                event.status != ReminderStatus.UNCONFIRMED
+                or event.escalation_status != EscalationStatus.ELIGIBLE
+            ):
+                return None
+            caregiver = self.get_primary_caregiver_internal(event.patient_id)
+            reason = None
+            active = self._conn.execute(
+                "SELECT 1 FROM medication_schedules WHERE id=? AND patient_id=? AND is_active=1",
+                (event.schedule_id, event.patient_id),
+            ).fetchone()
+            if active is None:
+                reason = "schedule_inactive"
+            elif caregiver is None:
+                reason = "no_primary_caregiver"
+            elif caregiver.whatsapp_opt_in_at is None:
+                reason = "whatsapp_opt_in_missing"
+            row = self._conn.execute(
+                """INSERT INTO notification_attempts
+                   (id, reminder_event_id, channel, request_status, attempted_at, error_code, idempotency_key, mocked)
+                   VALUES (?, ?, 'whatsapp', ?, ?, ?, ?, ?)
+                   ON CONFLICT(idempotency_key) DO NOTHING""",
+                (
+                    str(uuid4()),
+                    event_id,
+                    "FAILED" if reason else "PENDING",
+                    datetime.now(UTC).isoformat(),
+                    reason,
+                    key,
+                    int(mocked),
+                ),
             )
+            if row.rowcount != 1:
+                return None
+            if reason:
+                self._conn.execute(
+                    "UPDATE reminder_events SET escalation_status='FAILED' WHERE id=?", (event_id,)
+                )
+            attempt = self.get_notification_attempt_by_key(key)
+            assert attempt is not None
+            return attempt, caregiver if reason is None else None
+
+    def finish_whatsapp_attempt(
+        self,
+        attempt: NotificationAttemptRecord,
+        request_status: str,
+        message_id: str | None,
+        error_code: str | None,
+    ) -> NotificationAttemptRecord:
+        with self._conn:
+            updated = self._conn.execute(
+                """UPDATE notification_attempts SET request_status=?, provider_message_id=?, error_code=?
+                   WHERE id=? AND request_status='PENDING' AND delivery_status IS NULL""",
+                (request_status, message_id, error_code, attempt.id),
+            )
+            if updated.rowcount:
+                escalation = {"ACCEPTED": "SUBMITTED", "FAILED": "FAILED"}.get(
+                    request_status, "ELIGIBLE"
+                )
+                self._conn.execute(
+                    """UPDATE reminder_events SET escalation_status=?, updated_at=?
+                       WHERE id=? AND status='UNCONFIRMED'""",
+                    (escalation, datetime.now(UTC).isoformat(), attempt.reminder_event_id),
+                )
+        found = self.get_notification_attempt_by_key(attempt.idempotency_key)
+        assert found is not None
+        return found
 
     def update_notification_delivery_status(
         self,
         provider_message_id: str,
         delivery_status: str,
+        callback_key: str | None = None,
     ) -> NotificationAttemptRecord | None:
-        """Apply Meta webhook status callback (sent/delivered/read/failed) honestly."""
-        row = self._conn.execute(
-            "SELECT * FROM notification_attempts WHERE provider_message_id = ?",
-            (provider_message_id,),
-        ).fetchone()
-        if row is None:
-            return None
         with self._conn:
-            self._conn.execute(
-                "UPDATE notification_attempts SET delivery_status = ? WHERE id = ?",
-                (delivery_status, row["id"]),
-            )
-            if delivery_status in ("sent", "delivered", "read"):
-                next_esc = (
-                    EscalationStatus.DELIVERED.value
-                    if delivery_status in ("delivered", "read")
-                    else EscalationStatus.SENT.value
-                )
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                """SELECT * FROM notification_attempts WHERE provider_message_id=?
+                   OR (idempotency_key=? AND provider_message_id IS NULL AND request_status='PENDING')""",
+                (provider_message_id, callback_key),
+            ).fetchone()
+            if row is None:
+                return None
+            # A delayed sent/failed callback cannot undo observed delivery or read.
+            rank = {None: 0, "sent": 1, "failed": 2, "delivered": 3, "read": 4}
+            if rank[delivery_status] > rank[row["delivery_status"]]:
                 self._conn.execute(
-                    "UPDATE reminder_events SET escalation_status = ?, updated_at = ? WHERE id = ?",
-                    (next_esc, datetime.now(UTC).isoformat(), row["reminder_event_id"]),
+                    """UPDATE notification_attempts SET request_status='ACCEPTED',
+                       provider_message_id=?, delivery_status=?, error_code=NULL WHERE id=?""",
+                    (provider_message_id, delivery_status, row["id"]),
                 )
-            elif delivery_status == "failed":
+                escalation = {
+                    "read": "DELIVERED",
+                    "delivered": "DELIVERED",
+                    "sent": "SENT",
+                    "failed": "FAILED",
+                }
                 self._conn.execute(
-                    "UPDATE reminder_events SET escalation_status = ?, updated_at = ? WHERE id = ?",
-                    (EscalationStatus.FAILED.value, datetime.now(UTC).isoformat(), row["reminder_event_id"]),
+                    """UPDATE reminder_events SET escalation_status=?, updated_at=?
+                       WHERE id=? AND status='UNCONFIRMED'""",
+                    (
+                        escalation[delivery_status],
+                        datetime.now(UTC).isoformat(),
+                        row["reminder_event_id"],
+                    ),
                 )
-        updated = self._conn.execute(
-            "SELECT * FROM notification_attempts WHERE id = ?",
-            (row["id"],),
-        ).fetchone()
-        return self._row_to_notification_attempt(updated)
+            return self.get_notification_attempt_by_key(row["idempotency_key"])
 
     def list_notification_attempts_for_patient(
         self,
@@ -1477,6 +1641,7 @@ class BackendStateRepository:
     @staticmethod
     def _row_to_notification_attempt(row: sqlite3.Row) -> NotificationAttemptRecord:
         return NotificationAttemptRecord(
+            mocked=bool(row["mocked"]),
             id=row["id"],
             reminder_event_id=row["reminder_event_id"],
             channel=row["channel"],

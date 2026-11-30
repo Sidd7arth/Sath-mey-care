@@ -34,7 +34,7 @@ class ReminderReceiver:
         row = self._db.get_reminder_payload(event_id)
         if row is None:
             return None
-        if row["status"] == "CANCELLED":
+        if row["status"] in ("ACKNOWLEDGED", "CANCELLED") or not row["is_active"]:
             return None
         return DueReminderDisplay(
             event_id=str(row["id"]),

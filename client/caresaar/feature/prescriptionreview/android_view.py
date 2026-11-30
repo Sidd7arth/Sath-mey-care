@@ -145,7 +145,7 @@ class PrescriptionReviewView:
             self._collect_edits.clear()
             try:
                 await self._on_schedules_saved(tuple(schedule.id for schedule in result.schedules))
-            except (ClientError, OSError, RuntimeError, SQLiteError):
+            except (ClientError, OSError, RuntimeError, SQLiteError, TypeError, ValueError):
                 self._feedback.value = self._strings["handoff_failed"]
         finally:
             self._set_busy(None)

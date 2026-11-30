@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sqlite3
 import struct
 import wave
 from pathlib import Path
@@ -184,6 +185,28 @@ def test_authorization_blocks_other_user_access(tmp_path: Path) -> None:
         json={"patient_id": patient_id, "language_hint": "en-IN"},
     )
     assert forbidden_consult.status_code == 403
+
+
+def test_upgrade_preserves_the_original_of_an_edited_part_one_transcript(tmp_path: Path) -> None:
+    client, _ = _make_app(tmp_path, token_override=None)
+    owner = {"Authorization": "Bearer dev:migration-owner"}
+    patient = client.post("/api/v1/patients", headers=owner, json={"display_name": "Synthetic"}).json()
+    consultation = client.post("/api/v1/consultations", headers=owner, json={"patient_id": patient["id"]}).json()
+    consultation_id = consultation["id"]
+    route = f"/api/v1/consultations/{consultation_id}/transcript"
+    client.patch(route, headers=owner, json={"transcript_text": "Reviewed text"}).raise_for_status()
+    with sqlite3.connect(tmp_path / "backend.db") as db:
+        db.execute(
+            "INSERT INTO consultation_original_transcripts VALUES (?, ?)",
+            (consultation_id, "Original text"),
+        )
+    upgraded = BackendStateRepository(tmp_path / "backend.db")
+    try:
+        record = upgraded.get_consultation_for_actor(consultation_id, "migration-owner")
+        assert record.original_transcript_text == "Original text"
+        assert record.transcript_text == "Reviewed text"
+    finally:
+        upgraded.close()
 
 
 def test_transcript_history_pages_completed_consultations_for_the_authorized_patient(tmp_path: Path) -> None:

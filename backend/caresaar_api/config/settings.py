@@ -79,6 +79,7 @@ class Settings:
     whatsapp_api_version: str = "v21.0"
     whatsapp_template_name: str = ""
     whatsapp_template_language: str = "en"
+    whatsapp_app_secret: str = field(default="", repr=False)
     whatsapp_webhook_verify_token: str = field(default="", repr=False)
 
     medicine_search_provider: str = "DEMO"
@@ -187,6 +188,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         whatsapp_api_version=_clean_env("WHATSAPP_API_VERSION", "v21.0"),
         whatsapp_template_name=_clean_env("WHATSAPP_TEMPLATE_NAME"),
         whatsapp_template_language=_clean_env("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+        whatsapp_app_secret=_clean_env("WHATSAPP_APP_SECRET"),
         whatsapp_webhook_verify_token=_clean_env("WHATSAPP_WEBHOOK_VERIFY_TOKEN"),
         medicine_search_provider=_clean_env("MEDICINE_SEARCH_PROVIDER", "DEMO"),
         medicine_search_api_key=_clean_env("MEDICINE_SEARCH_API_KEY"),

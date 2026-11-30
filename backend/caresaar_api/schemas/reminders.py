@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from caresaar_api.schemas.contracts import EscalationStatus, ReminderStatus
 from caresaar_api.schemas.prescriptions import ActiveScheduleSummary
@@ -37,11 +38,12 @@ class ReminderEventSyncResponse(BaseModel):
 
 
 class ScheduleTtsRequest(BaseModel):
-    local_time: str
-    language: str = "hi-IN"
+    local_time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    language: Literal["en", "hi", "en-IN", "hi-IN"] = "hi-IN"
 
 
 class ScheduleTtsResponse(BaseModel):
+    local_time: str
     schedule_id: UUID
     schedule_version: int
     phrase_hash: str
@@ -53,3 +55,14 @@ class ScheduleTtsResponse(BaseModel):
     available: bool
     error_code: str | None = None
     error_message: str | None = None
+
+class DemoApproval(BaseModel):
+    occurrence_id: UUID
+    scheduled_at: AwareDatetime
+    approved_at: AwareDatetime
+
+
+class DemoBinding(BaseModel):
+    patient_id: UUID
+    schedule_id: UUID
+    event_id: UUID

@@ -175,6 +175,7 @@ class RemoteMedicationSearchResponse(BaseModel):
 
 
 class RemoteScheduleTts(BaseModel):
+    local_time: str | None = None
     schedule_id: str
     schedule_version: int
     phrase_hash: str
@@ -198,7 +199,14 @@ class RemoteCaregiver(BaseModel):
     created_at: datetime
 
 
+class RemoteDemoBinding(BaseModel):
+    patient_id: UUID
+    schedule_id: UUID
+    event_id: UUID
+
+
 class RemoteNotificationAttempt(BaseModel):
+    mocked: bool = False
     id: str
     reminder_event_id: str
     channel: str
@@ -471,12 +479,21 @@ class CaresaarApiClient:
         )
         return RemoteScheduleTts.model_validate(response.json())
 
+    def bind_demo_approval(self, occurrence_id: str, scheduled_at: datetime,
+                           approved_at: datetime) -> RemoteDemoBinding:
+        response = self._request("POST", "/api/v1/development/reminder-demo/approval", json={
+            "occurrence_id": occurrence_id, "scheduled_at": scheduled_at.isoformat(),
+            "approved_at": approved_at.isoformat(),
+        })
+        return RemoteDemoBinding.model_validate(response.json())
+
     def register_caregiver(
         self,
         patient_id: str,
         display_name: str,
         phone_e164: str,
         is_primary: bool = True,
+        whatsapp_opt_in_at: datetime | None = None,
     ) -> RemoteCaregiver:
         response = self._request(
             "POST",
@@ -486,6 +503,7 @@ class CaresaarApiClient:
                 "display_name": display_name,
                 "phone_e164": phone_e164,
                 "is_primary": is_primary,
+                "whatsapp_opt_in_at": whatsapp_opt_in_at.isoformat() if whatsapp_opt_in_at else None,
             },
         )
         return RemoteCaregiver.model_validate(response.json())
