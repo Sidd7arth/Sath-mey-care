@@ -34,7 +34,13 @@ bundle_id = "org.caresaar.companion"
 build_number = 3
 
 [tool.flet.app]
-exclude = ["tests", "credentials.json", "caresaar.egg-info"]
+exclude = ["tests", "credentials.json", "caresaar.egg-info", "android-alarm"]
+
+[tool.flet.android]
+dependencies = ["caresaar-android-alarm==0.1.0"]
+
+[tool.flet.android.dev_packages]
+caresaar-android-alarm = "android-alarm"
 
 [tool.flet.android.manifest_application]
 allowBackup = false

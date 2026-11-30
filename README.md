@@ -65,6 +65,26 @@ Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The A
 
 On WSL, Windows `adb.exe` can install the APK on a phone connected to Windows. Use the APK's Windows path from `wslpath -w client/build/apk/caresaar.apk`.
 
+### Android reminder checkpoint
+
+Enable the development-only reminder screen with a build asset. It starts in a separate profile under `FLET_APP_STORAGE_DATA/reminder-demo/reminders.sqlite3` and uses synthetic English text.
+
+```bash
+mkdir -p client/assets
+printf 'DEMO\n' > client/assets/reminder-demo.txt
+.venv/bin/flet build apk client --arch arm64-v8a --python-version 3.12
+adb devices -l
+adb install -r client/build/apk/caresaar.apk
+```
+
+Omit the `reminder-demo.txt` asset from regular builds. Use a fresh test installation or Android test user for a new run.
+
+1. Open Caresaar. Record the phone model and Android version. Confirm that the screen shows zero active schedules, zero saved occurrences, and no Android alarm.
+2. Check notification access. Use **Allow notifications** or **Open notification settings** as needed. **Open exact-alarm settings** offers access on Android 12 and later. When exact access is off, the app displays inexact delivery and Android may deliver late.
+3. Review the proposed Asia/Kolkata time and tap **Approve DEMO schedule**. The app saves the schedule and occurrence, then submits the same occurrence to `AlarmManager` twice. Check there is one SQLite occurrence and one matching pending broadcast in `adb shell dumpsys alarm`. Its action is `org.caresaar.reminders.FIRE`.
+4. Enable airplane mode and press Home. Record when the single generic Caresaar notification appears. Tap it and confirm that the app opens **DEMO Medicine**, the practice instruction, and the same IST schedule time. The app can show Android's notification post time after returning to the DEMO screen.
+5. If background delivery is unavailable, wait until the scheduled time, open Caresaar, and tap **Open due reminder in foreground**. Record the on-screen opening time and the platform limitation.
+
 ## Database migrations
 
 Supabase PostgreSQL migrations live in [supabase/migrations/0001_initial_schema.sql](supabase/migrations/0001_initial_schema.sql) and include Row Level Security (RLS) policies scoping records to the owning patient user or linked caregiver user. Apply this SQL file in your Supabase SQL Editor before enabling cloud sync. Profile setup currently saves to the backend's SQLite database and the phone.

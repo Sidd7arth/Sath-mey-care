@@ -19,6 +19,15 @@ class AlarmSpec:
     trigger_at_utc: datetime
     idempotency_key: str
 
+    @classmethod
+    def from_occurrence(cls, event: ReminderEvent) -> AlarmSpec:
+        return cls(
+            occurrence_id=event.id,
+            schedule_id=event.schedule_id,
+            trigger_at_utc=event.snoozed_until_utc or event.scheduled_at_utc,
+            idempotency_key=event.idempotency_key,
+        )
+
 
 class AlarmBackend(Protocol):
     def schedule_exact(self, spec: AlarmSpec) -> None: ...
@@ -64,31 +73,37 @@ class LocalAlarmCoordinator:
         from_utc: datetime,
         horizon_days: int = 2,
     ) -> list[ReminderEvent]:
-        schedules = self._db.list_active_schedules(patient_id)
+        created = self.persist_for_patient(
+            self._db, patient_id, from_utc=from_utc, horizon_days=horizon_days
+        )
+        for event in created:
+            self._backend.schedule_exact(AlarmSpec.from_occurrence(event))
+        return created
+
+    @classmethod
+    def persist_for_patient(
+        cls,
+        db: LocalDatabase,
+        patient_id: str,
+        *,
+        from_utc: datetime,
+        horizon_days: int = 2,
+    ) -> list[ReminderEvent]:
+        """Prepare durable occurrences before a synchronous or async platform call."""
         created: list[ReminderEvent] = []
-        for sched in schedules:
+        for sched in db.list_active_schedules(patient_id):
             created.extend(
-                self._expand_and_register(
-                    sched=sched,
-                    from_utc=from_utc,
-                    horizon_days=horizon_days,
-                )
+                cls._expand_occurrences(sched=sched, from_utc=from_utc, horizon_days=horizon_days)
             )
+        for event in created:
+            db.upsert_reminder_event(event)
         return created
 
     def restore_after_reboot(self, patient_id: str) -> int:
         """Re-register persisted PENDING and SNOOZED events from SQLite after reboot/restart."""
         upcoming = self._db.list_upcoming_events(patient_id)
         for event in upcoming:
-            trigger_at = event.snoozed_until_utc or event.scheduled_at_utc
-            self._backend.schedule_exact(
-                AlarmSpec(
-                    occurrence_id=event.id,
-                    schedule_id=event.schedule_id,
-                    trigger_at_utc=trigger_at,
-                    idempotency_key=event.idempotency_key,
-                )
-            )
+            self._backend.schedule_exact(AlarmSpec.from_occurrence(event))
         return len(upcoming)
 
     def handle_schedule_cancelled_or_edited(
@@ -105,8 +120,8 @@ class LocalAlarmCoordinator:
             self._backend.cancel(eid)
         return cancelled_ids
 
-    def _expand_and_register(
-        self,
+    @staticmethod
+    def _expand_occurrences(
         *,
         sched: MedicationSchedule,
         from_utc: datetime,
@@ -142,16 +157,6 @@ class LocalAlarmCoordinator:
                     scheduled_local_time=local_iso,
                     status=ReminderStatus.PENDING,
                     idempotency_key=idemp_key,
-                )
-                # Persist in local DB BEFORE registering alarm
-                self._db.upsert_reminder_event(event)
-                self._backend.schedule_exact(
-                    AlarmSpec(
-                        occurrence_id=event.id,
-                        schedule_id=event.schedule_id,
-                        trigger_at_utc=due_utc,
-                        idempotency_key=idemp_key,
-                    )
                 )
                 results.append(event)
         return results
