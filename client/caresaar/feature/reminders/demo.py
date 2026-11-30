@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid5
 
 from caresaar.audio.playback.player import AudioPlaybackBackend, OfflineReminderAudioManager
-from caresaar.core.network.api_client import CaresaarApiClient
+from caresaar.core.error.errors import ClientError, ErrorKind
+from caresaar.core.network.api_client import CaresaarApiClient, RemoteDemoBinding
 from caresaar.core.time.clock import DEFAULT_TIMEZONE, ensure_iana_timezone, utc_now
 from caresaar.data.local.database import LocalDatabase
 from caresaar.domain.model.models import (
@@ -17,8 +20,10 @@ from caresaar.domain.model.models import (
     ReminderEvent,
     ReminderStatus,
 )
+from caresaar.feature.caregiver.presenter import format_honest_notification_status
 from caresaar.feature.reminders.presenter import ReminderCardView, ReminderExperiencePresenter
 from caresaar.scheduling.alarm.scheduler import LocalAlarmCoordinator, stable_occurrence_id
+from caresaar.scheduling.worker.sync_worker import ReminderSyncWorker
 
 PATIENT_ID = "reminder-demo-patient"
 SCHEDULE_ID = "reminder-demo-schedule"
@@ -41,6 +46,42 @@ def demo_enabled() -> bool:
 def draft_due_time(now: datetime) -> datetime:
     local_now = now.astimezone(ensure_iana_timezone(DEFAULT_TIMEZONE))
     return (local_now + timedelta(minutes=3)).replace(second=0, microsecond=0)
+
+
+class _DemoEventSync:
+    """Translate only this approved fixture's legacy IDs at the HTTP boundary."""
+
+    def __init__(self, api: CaresaarApiClient, binding: RemoteDemoBinding, event_id: str) -> None:
+        self.api, self.binding, self.event_id = api, binding, event_id
+
+    def sync_reminder_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        wire = []
+        for event in events:
+            if (event["event_id"], event["patient_id"], event["schedule_id"]) != (
+                self.event_id,
+                PATIENT_ID,
+                SCHEDULE_ID,
+            ):
+                raise ValueError("Unexpected occurrence in the isolated DEMO outbox.")
+            wire.append(
+                dict(
+                    event,
+                    patient_id=str(self.binding.patient_id),
+                    schedule_id=str(self.binding.schedule_id),
+                    event_id=str(self.binding.event_id),
+                    idempotency_key=f"demo:{self.binding.event_id}",
+                )
+            )
+        response = self.api.sync_reminder_events(wire)
+        rows = response.get("events")
+        if not isinstance(rows, list):
+            raise ClientError(ErrorKind.SERVER_ERROR, "Missing DEMO sync receipt.")
+        receipts = [
+            dict(row, id=self.event_id)
+            for row in rows
+            if isinstance(row, dict) and row.get("id") == str(self.binding.event_id)
+        ]
+        return {"events": receipts}
 
 
 class DemoReminder:
@@ -147,6 +188,35 @@ class DemoReminder:
             expected_text=text,
         )
 
+    def evaluate_alert(self, now: datetime | None = None) -> ReminderEvent | None:
+        ReminderSyncWorker(self._db).evaluate_overdue_events(PATIENT_ID, now_utc=now)
+        return self.occurrence()
+
+    def bind_alert(self, api: CaresaarApiClient) -> RemoteDemoBinding:
+        event = self.occurrence()
+        schedules = self._db.list_active_schedules(PATIENT_ID)
+        if event is None or len(schedules) != 1:
+            raise ValueError("Approve the DEMO schedule before linking a caregiver.")
+        approved = schedules[0].confirmed_at_utc
+        namespace = uuid5(UUID(event.id), approved.astimezone(UTC).isoformat())
+        api.set_bearer_token(f"dev:reminder-demo-{namespace}")
+        return api.bind_demo_approval(event.id, event.scheduled_at_utc, approved)
+
+    def sync_alert(self, api: CaresaarApiClient, now: datetime | None = None) -> str:
+        event = self.evaluate_alert(now)
+        if event is None:
+            return "Approve the DEMO schedule first."
+        binding = self.bind_alert(api)
+        worker = ReminderSyncWorker(self._db, _DemoEventSync(api, binding, event.id))
+        if worker.sync_pending().failed:
+            return "Caregiver alert status unavailable. The backend did not confirm reminder sync."
+        for attempt in api.list_notifications(str(binding.patient_id)):
+            if attempt.reminder_event_id == str(binding.event_id):
+                return format_honest_notification_status(attempt)
+        if event.status == ReminderStatus.ACKNOWLEDGED:
+            return "Medicine Taken recorded. No caregiver alert."
+        return "No caregiver alert has been submitted."
+
     def claim_announcement(self, event: ReminderEvent) -> bool:
         return self._db.claim_announcement(event)
 
@@ -163,7 +233,7 @@ class DemoReminder:
         if (
             event is None
             or event.id != occurrence_id
-            or event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED)
+            or event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED, ReminderStatus.UNCONFIRMED)
             or (event.snoozed_until_utc or event.scheduled_at_utc) > (now or utc_now())
         ):
             return None

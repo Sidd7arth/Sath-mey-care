@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 from pathlib import Path
 
 import flet as ft
@@ -30,6 +31,7 @@ async def show_home(page: ft.Page) -> None:
         if origin and directory
         else None
     )
+    alert_status: str | None = None
     language = "en"
     summary: HomeSummary | None = None
     setting_up = False
@@ -125,6 +127,13 @@ async def show_home(page: ft.Page) -> None:
                         color=theme.fg_muted,
                     )
                 )
+            if signed_in and profile:
+                details.append(ft.OutlinedButton(
+                    "Sync caregiver alerts" if language == "en" else "देखभालकर्ता अलर्ट जाँचें",
+                    on_click=sync_alerts, disabled=busy, height=theme.button_min_height_px,
+                ))
+                if alert_status:
+                    details.append(ft.Text(alert_status, size=20))
             content.controls.append(
                 ft.Container(
                     content=ft.Column(controls=details, spacing=12),
@@ -151,6 +160,20 @@ async def show_home(page: ft.Page) -> None:
                 )
             )
         page.update()
+
+    async def sync_alerts() -> None:
+        nonlocal busy, alert_status
+        if busy or not setup or not setup.signed_in:
+            return
+        busy = True
+        render()
+        try:
+            alert_status = await asyncio.to_thread(setup.sync_caregiver_alerts)
+        except (ClientError, ValueError, OSError, sqlite3.Error):
+            alert_status = "Caregiver status unavailable. Check the connection and sign-in."
+        finally:
+            busy = False
+            render()
 
     async def change_language() -> None:
         nonlocal language
@@ -229,7 +252,7 @@ async def show_home(page: ft.Page) -> None:
             render()
 
     async def back_or_sign_out() -> None:
-        nonlocal setting_up, creating_account, feedback, notice, summary
+        nonlocal setting_up, creating_account, feedback, notice, summary, alert_status
         if busy:
             return
         if setup is not None:
@@ -243,6 +266,7 @@ async def show_home(page: ft.Page) -> None:
         feedback = None
         notice = None
         summary = None
+        alert_status = None
         render()
 
     page.add(ft.SafeArea(content, expand=True, minimum_padding=24))

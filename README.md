@@ -92,7 +92,15 @@ Use the same DEMO installation and approved occurrence. Install updates with `ad
 1. While online, tap **Prepare speech online**. Use a development backend with `APP_ENV=development`, `AUTH_MODE=dev_local`, and Google Cloud TTS configured. Supply its HTTPS origin in the build's `backend-url.txt` or enter it when the DEMO screen asks. Wait for **Speech saved for offline playback**.
 2. Enable airplane mode. At the due time tap the Android notification, or use **Open due reminder in foreground**. The card attempts automatic playback once for this due time. **Speak again / फिर सुनें** replays it. Android uses a locally installed voice in the patient's language if the clip is missing or cannot play. The card reports the voice source or shows **Voice unavailable**.
 3. Tap **Snooze / बाद में याद दिलाएँ**. The DEMO interval is one minute. Close and reopen Caresaar, check the displayed IST time, and open the reminder again when due. Android's inexact delivery and idle throttling can delay the second notification.
-4. Tap **Medicine Taken / दवा ले ली** and reopen Caresaar. The acknowledgement time is visible. Each action and its pending sync entry are committed together in SQLite. The synthetic profile keeps its outbox local.
+4. Tap **Medicine Taken / दवा ले ली** and reopen Caresaar. The acknowledgement time is visible. Each action and its pending sync entry are committed together in SQLite. The pending entries survive restart until a foreground sync succeeds.
+
+### Caregiver alert checkpoint
+
+Use **Set up test caregiver** on an approved DEMO occurrence to register a test recipient on an isolated development backend. The WhatsApp opt-in starts unchecked. Record it only after that caregiver explicitly agrees. Saving a number alone leaves alerts unavailable. A signed-in account with an existing approved routine can use **Sync caregiver alerts** on its home screen.
+
+The phone queues an unconfirmed occurrence in private SQLite after the usual 15-minute grace and two 15-minute retry intervals. A snoozed occurrence uses the new reminder time plus the 15-minute grace. The DEMO evaluates the deadline while open and on reopening or syncing. With a configured backend the DEMO also tries foreground sync at the deadline or on Android resume. Enable airplane mode, let the deadline pass, reconnect and tap **Sync caregiver alert** to retry. The backend checks the authorized patient, active schedule, primary caregiver and recorded opt-in. It reserves one notification attempt before calling Meta. The screen reports missing prerequisites, an uncertain submission, or the latest provider status. Tap sync again to refresh the status. Acknowledging before reconnect suppresses the queued escalation.
+
+Use an approved Meta template describing an unconfirmed reminder, with two body parameters for the reminder label and scheduled time. The backend requires a sender ID, an access token and the template name. Status callbacks require the Meta app secret and a subscribed HTTPS webhook. The integration tests use a test clock, isolated databases and a mocked provider. Android background upload and physical airplane-mode delivery require device verification.
 
 ## Database migrations
 

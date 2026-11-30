@@ -7,17 +7,33 @@ from uuid import uuid4
 
 from caresaar.core.error.errors import ClientError
 from caresaar.core.network.api_client import CaresaarApiClient, RemoteNotificationAttempt
+from caresaar.core.time.clock import utc_now
 from caresaar.data.local.database import LocalDatabase
 from caresaar.domain.model.models import CaregiverContact
 
 
 def format_honest_notification_status(attempt: RemoteNotificationAttempt) -> str:
     """Distinguish API submission acceptance from provider-confirmed delivery."""
+    prefix = "Mocked · " if attempt.mocked else ""
     if attempt.delivery_status:
-        return f"Provider status: {attempt.delivery_status}"
+        return prefix + f"Provider status: {attempt.delivery_status}"
     if attempt.request_status == "ACCEPTED":
-        return "Alert submitted (API accepted — delivery confirmation pending webhook)"
-    return f"Alert failed ({attempt.error_code or 'unknown_error'})"
+        return prefix + "Alert submitted (delivery confirmation pending webhook)"
+    reason = attempt.error_code or ""
+    if reason == "schedule_inactive":
+        return prefix + "Alert unavailable. The approved schedule is inactive."
+    if reason == "no_primary_caregiver":
+        return prefix + "Alert unavailable. No primary caregiver is registered."
+    if reason == "whatsapp_opt_in_missing":
+        return prefix + "Alert unavailable. The primary caregiver's WhatsApp opt-in is missing."
+    if attempt.request_status == "PENDING":
+        return prefix + "Submission unconfirmed. Awaiting provider status."
+    if reason.startswith("whatsapp_missing_"):
+        fields = {"token": "access token", "sender": "sender ID", "template": "approved template"}
+        missing = [fields[k] for k in reason.removeprefix("whatsapp_missing_").split("_") if k in fields]
+        if missing:
+            return prefix + "WhatsApp unavailable. Missing " + ", ".join(missing) + "."
+    return prefix + f"Alert failed ({reason or 'unknown_error'})"
 
 
 @dataclass
@@ -43,6 +59,7 @@ class CaregiverPresenter:
         display_name: str,
         phone_e164: str,
         sync_to_backend: bool = True,
+        whatsapp_opt_in: bool = False,
     ) -> CaregiverSettingsState:
         self.state.error_message = None
         self.state.status_message = None
@@ -53,6 +70,7 @@ class CaregiverPresenter:
                 display_name=display_name,
                 phone_e164=phone_e164,
                 is_primary=True,
+                whatsapp_opt_in_at_utc=utc_now() if whatsapp_opt_in else None,
             )
         except ValueError as exc:
             self.state.error_message = str(exc)
@@ -67,6 +85,7 @@ class CaregiverPresenter:
                     display_name=display_name,
                     phone_e164=phone_e164,
                     is_primary=True,
+                    whatsapp_opt_in_at=contact.whatsapp_opt_in_at_utc,
                 )
                 self.state.status_message = "Primary caregiver saved locally and synced."
             except ClientError as exc:

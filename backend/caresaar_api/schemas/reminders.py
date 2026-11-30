@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from caresaar_api.schemas.contracts import EscalationStatus, ReminderStatus
 from caresaar_api.schemas.prescriptions import ActiveScheduleSummary
@@ -55,3 +55,14 @@ class ScheduleTtsResponse(BaseModel):
     available: bool
     error_code: str | None = None
     error_message: str | None = None
+
+class DemoApproval(BaseModel):
+    occurrence_id: UUID
+    scheduled_at: AwareDatetime
+    approved_at: AwareDatetime
+
+
+class DemoBinding(BaseModel):
+    patient_id: UUID
+    schedule_id: UUID
+    event_id: UUID

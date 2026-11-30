@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import logging
-from uuid import UUID
+from datetime import UTC
+from uuid import NAMESPACE_URL, UUID, uuid5
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 
@@ -16,6 +18,8 @@ from caresaar_api.repositories.consultation_repo import (
 from caresaar_api.schemas.contracts import ReminderEventSyncRequest, ReminderStatus
 from caresaar_api.schemas.prescriptions import ActiveScheduleSummary
 from caresaar_api.schemas.reminders import (
+    DemoApproval,
+    DemoBinding,
     PatientScheduleResponse,
     ReminderEventSyncResponse,
     ReminderEventSyncResponseItem,
@@ -63,6 +67,25 @@ class ReminderController:
         self._tts = tts_service
         self._escalation = escalation_service
 
+    def bind_demo_approval(self, body: DemoApproval, actor: AuthenticatedActor) -> DemoBinding:
+        namespace = uuid5(body.occurrence_id, body.approved_at.astimezone(UTC).isoformat())
+        if (
+            not self._reminder_demo
+            or actor.auth_mode != "dev_local"
+            or actor.user_id != f"reminder-demo-{namespace}"
+        ):
+            raise HTTPException(403, "The DEMO requires a development backend with local auth.")
+        local = body.scheduled_at.astimezone(ZoneInfo("Asia/Kolkata"))
+        key = f"reminder-demo-schedule:{local:%Y-%m-%dT%H:%M}:v1"
+        if (
+            body.occurrence_id != uuid5(NAMESPACE_URL, f"caresaar:reminder:{key}")
+            or local.second
+            or local.microsecond
+            or body.approved_at >= body.scheduled_at
+        ):
+            raise HTTPException(422, "Invalid approved DEMO occurrence.")
+        return self._repo.bind_demo_approval(namespace, local, body.approved_at, actor.user_id)
+
     def get_patient_schedule(
         self,
         patient_id: str,
@@ -97,7 +120,8 @@ class ReminderController:
         actor: AuthenticatedActor,
     ) -> ReminderEventSyncResponse:
         records = self._repo.sync_reminder_events(body.events, actor.user_id)
-        if self._supabase is not None and self._supabase.is_configured():
+        synthetic = self._reminder_demo and actor.auth_mode == "dev_local" and actor.user_id.startswith("reminder-demo-")
+        if not synthetic and self._supabase is not None and self._supabase.is_configured():
             await self._supabase.upsert_rows(
                 "reminder_events",
                 [

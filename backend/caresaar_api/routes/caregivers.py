@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -77,7 +77,7 @@ async def verify_whatsapp_webhook(
 
 @router.post("/webhooks/whatsapp", response_model=WhatsAppWebhookAck)
 async def receive_whatsapp_webhook(
-    payload: dict[str, Any],
+    request: Request,
     controller: Annotated[CaregiverController, Depends(get_caregiver_controller)],
 ) -> WhatsAppWebhookAck:
-    return controller.process_webhook(payload)
+    return controller.process_webhook(await request.body(), request.headers.get("X-Hub-Signature-256"))

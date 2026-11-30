@@ -28,6 +28,7 @@ class NotificationSubmission:
 
 
 class CaregiverNotificationProvider(Protocol):
+    mocked: bool
     async def send_template(self, data: CaregiverAlertInput) -> NotificationSubmission: ...
 
 
@@ -40,6 +41,7 @@ class WhatsAppCloudAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
+        self.mocked = isinstance(transport, httpx.MockTransport)
         self._settings = settings
         self._transport = transport
         self._timeout = timeout_seconds
@@ -52,11 +54,18 @@ class WhatsAppCloudAdapter:
         )
 
     async def send_template(self, data: CaregiverAlertInput) -> NotificationSubmission:
-        if not self.is_configured():
+        missing = [
+            label for label, value in (
+                ("token", self._settings.whatsapp_access_token),
+                ("sender", self._settings.whatsapp_phone_number_id),
+                ("template", self._settings.whatsapp_template_name),
+            ) if not value
+        ]
+        if missing:
             return NotificationSubmission(
                 accepted=False,
                 request_status="FAILED",
-                error_code="whatsapp_unconfigured",
+                error_code="whatsapp_missing_" + "_".join(missing),
                 error_message="Meta WhatsApp Cloud API credentials or template are not configured.",
             )
 
@@ -70,6 +79,7 @@ class WhatsAppCloudAdapter:
             "messaging_product": "whatsapp",
             "to": to_digits,
             "type": "template",
+            "biz_opaque_callback_data": data.idempotency_key,
             "template": {
                 "name": self._settings.whatsapp_template_name,
                 "language": {"code": self._settings.whatsapp_template_language or "en"},
@@ -101,14 +111,14 @@ class WhatsAppCloudAdapter:
         except httpx.TimeoutException:
             return NotificationSubmission(
                 accepted=False,
-                request_status="FAILED",
+                request_status="PENDING",
                 error_code="whatsapp_timeout",
                 error_message="WhatsApp API request timed out.",
             )
         except httpx.RequestError:
             return NotificationSubmission(
                 accepted=False,
-                request_status="FAILED",
+                request_status="PENDING",
                 error_code="whatsapp_network_error",
                 error_message="Unable to reach Meta WhatsApp Cloud API.",
             )
@@ -117,7 +127,7 @@ class WhatsAppCloudAdapter:
             err_code = f"whatsapp_http_{response.status_code}"
             try:
                 err_obj = response.json().get("error", {})
-                if isinstance(err_obj, dict) and err_obj.get("code"):
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), int):
                     err_code = f"whatsapp_{err_obj['code']}"
             except ValueError:
                 pass
@@ -128,13 +138,17 @@ class WhatsAppCloudAdapter:
                 error_message="WhatsApp Cloud API rejected the template notification.",
             )
 
-        res_json = response.json()
-        messages = res_json.get("messages", [])
-        message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
-        if not message_id:
+        try:
+            res_json = response.json()
+        except ValueError:
+            res_json = None
+        messages = res_json.get("messages") if isinstance(res_json, dict) else None
+        message_id = (messages[0].get("id") if isinstance(messages, list)
+                      and messages and isinstance(messages[0], dict) else None)
+        if not isinstance(message_id, str) or not message_id.strip():
             return NotificationSubmission(
                 accepted=False,
-                request_status="FAILED",
+                request_status="PENDING",
                 error_code="whatsapp_missing_message_id",
                 error_message="WhatsApp Cloud API did not return a provider message ID.",
             )

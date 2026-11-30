@@ -108,7 +108,7 @@ def test_state_machine_snooze_unconfirmed_and_outbox_retry_sync() -> None:
 
             body = json.loads(req.content.decode("utf-8"))
             synced_batches.append(body["events"])
-            return httpx.Response(200, json={"synced_count": len(body["events"]), "events": []})
+            return httpx.Response(200, json={"synced_count": len(body["events"]), "events": [{"id": e["event_id"]} for e in body["events"]]})
 
         worker = ReminderSyncWorker(
             db=db,

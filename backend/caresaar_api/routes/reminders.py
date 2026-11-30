@@ -11,6 +11,8 @@ from caresaar_api.controllers.reminder_controller import ReminderController
 from caresaar_api.middleware.auth import AuthenticatedActor, require_authenticated_actor
 from caresaar_api.schemas.contracts import ReminderEventSyncRequest
 from caresaar_api.schemas.reminders import (
+    DemoApproval,
+    DemoBinding,
     PatientScheduleResponse,
     ReminderEventSyncResponse,
     ScheduleTtsRequest,
@@ -59,3 +61,11 @@ async def synthesize_schedule_tts(
     controller: Annotated[ReminderController, Depends(get_reminder_controller)],
 ) -> ScheduleTtsResponse:
     return await controller.synthesize_schedule_tts(str(schedule_id), body, actor)
+
+@router.post("/development/reminder-demo/approval", response_model=DemoBinding)
+async def bind_demo_approval(
+    body: DemoApproval,
+    actor: Annotated[AuthenticatedActor, Depends(require_authenticated_actor)],
+    controller: Annotated[ReminderController, Depends(get_reminder_controller)],
+) -> DemoBinding:
+    return controller.bind_demo_approval(body, actor)

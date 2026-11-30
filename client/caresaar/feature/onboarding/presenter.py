@@ -16,7 +16,9 @@ from caresaar.core.network.api_client import CaresaarApiClient, RemotePatient, R
 from caresaar.core.time.clock import DEFAULT_TIMEZONE
 from caresaar.data.local.database import LocalDatabase
 from caresaar.domain.model.models import PatientProfile
+from caresaar.feature.caregiver.presenter import format_honest_notification_status
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
+from caresaar.scheduling.worker.sync_worker import ReminderSyncWorker
 
 
 def load_backend_origin(raw_url: str | None = None) -> str | None:
@@ -83,6 +85,22 @@ class PatientSetupPresenter:
             display_name.strip(), language, DEFAULT_TIMEZONE
         )
         return self._save_profile(self._user_id, remote_patient)
+
+    def sync_caregiver_alerts(self) -> str:
+        if self._user_id is None:
+            raise ClientError(ErrorKind.UNAUTHORIZED, "Sign in to check caregiver alerts.")
+        path = self._account_root / str(self._user_id) / "caresaar_local.db"
+        with closing(LocalDatabase(path)) as db:
+            patient = db.get_primary_patient()
+            if patient is None:
+                return "Save a patient profile before checking caregiver alerts."
+            worker = ReminderSyncWorker(db, self._api)
+            worker.evaluate_overdue_events(patient.id)
+            if worker.sync_pending().failed:
+                return "Reminder sync unavailable. Check the connection and try again."
+            attempts = self._api.list_notifications(patient.id)
+            return (format_honest_notification_status(attempts[-1]) if attempts
+                    else "No caregiver alert has been submitted.")
 
     def sign_out(self) -> None:
         self._api.set_bearer_token(None)

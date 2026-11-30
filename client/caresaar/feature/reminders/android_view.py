@@ -6,12 +6,13 @@ import asyncio
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 import flet as ft
 
-from caresaar.core.error.errors import ClientError
+from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient
 from caresaar.core.time.clock import DEFAULT_TIMEZONE, ensure_iana_timezone, utc_now
 from caresaar.domain.model.models import ReminderStatus
@@ -29,6 +30,7 @@ from caresaar.scheduling.alarm.android import (
     AndroidPlaybackBackend,
 )
 from caresaar.scheduling.alarm.scheduler import AlarmSpec
+from caresaar.scheduling.state.state_machine import EscalationPolicy
 
 
 async def show_reminder_demo(page: ft.Page) -> None:
@@ -63,6 +65,12 @@ async def show_reminder_demo(page: ft.Page) -> None:
     speaking = False
     preparing = False
     voice_label = ""
+    alert_label = ""
+    editing_contact = False
+    alert_syncing = False
+    contact_phone = ft.TextField(label="Test caregiver phone (international format)")
+    opt_in = ft.Checkbox(label="This caregiver explicitly agreed to WhatsApp reminder alerts.", value=False)
+    deadline_task: asyncio.Task[None] | None = None
     origin = load_backend_origin()
     enter_origin = False
     origin_field = ft.TextField(label="Development backend HTTPS address")
@@ -94,8 +102,9 @@ async def show_reminder_demo(page: ft.Page) -> None:
                     ft.Text(voice_label, size=20),
                     button("Speak again / फिर सुनें", speak),
                     button("Medicine Taken / दवा ले ली", acknowledge),
-                    button("Snooze / बाद में याद दिलाएँ", snooze),
-                    ft.Text("DEMO snooze interval is 1 minute.", size=18),
+                    *([button("Snooze / बाद में याद दिलाएँ", snooze),
+                       ft.Text("DEMO snooze interval is 1 minute.", size=18)]
+                      if event.status != ReminderStatus.UNCONFIRMED else []),
                     ft.Text(observed or "", size=18),
                     button("Back to DEMO", back),
                 ]
@@ -154,6 +163,9 @@ async def show_reminder_demo(page: ft.Page) -> None:
                 content.controls.append(ft.Text(
                     f"Medicine Taken / दवा ले ली · {local_label(event.acknowledged_at_utc)}", size=26
                 ))
+            elif event.status == ReminderStatus.UNCONFIRMED:
+                content.controls.extend([ft.Text("Reminder unconfirmed", size=24),
+                                         button("Open due reminder in foreground", foreground)])
             elif event.status in (ReminderStatus.PENDING, ReminderStatus.SNOOZED):
                 if event.snoozed_until_utc:
                     content.controls.append(ft.Text(f"Snoozed until {local_label(due)}", size=26))
@@ -161,14 +173,22 @@ async def show_reminder_demo(page: ft.Page) -> None:
                 speech_state = "Speech saved for offline playback." if cached else "No cached speech."
                 content.controls.append(ft.Text(speech_state, size=20))
                 if not cached:
-                    if enter_origin:
-                        content.controls.append(origin_field)
                     content.controls.append(button("Prepare speech online", prepare))
                 if preparing:
                     content.controls.append(ft.Text("Preparing speech…", size=20))
                 if native is not None and event.status == ReminderStatus.PENDING:
                     content.controls.append(button("Register same occurrence twice", register))
                 content.controls.append(button("Open due reminder in foreground", foreground))
+            if event:
+                if enter_origin:
+                    content.controls.append(origin_field)
+                if alert_label:
+                    content.controls.append(ft.Text(alert_label, size=22))
+                content.controls.append(button("Sync caregiver alert", sync_alert))
+                if editing_contact:
+                    content.controls.extend([contact_phone, opt_in, button("Save test caregiver", save_contact)])
+                else:
+                    content.controls.append(button("Set up test caregiver", edit_contact))
             if native is not None:
                 content.controls.append(button("Check Android status", check_status))
         if message:
@@ -210,6 +230,7 @@ async def show_reminder_demo(page: ft.Page) -> None:
         try:
             now = utc_now()
             event = demo.approve(draft, now)
+            watch_deadline()
             await register_twice()
         except ValueError as exc:
             draft = draft_due_time(utc_now())
@@ -232,6 +253,110 @@ async def show_reminder_demo(page: ft.Page) -> None:
         finally:
             await refresh_status()
             busy = False
+            render()
+
+    def watch_deadline() -> None:
+        nonlocal deadline_task
+        if deadline_task:
+            deadline_task.cancel()
+            deadline_task = None
+        if event is None or event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED):
+            return
+        due = EscalationPolicy().escalation_deadline(
+            event.scheduled_at_utc, event.snoozed_until_utc
+        )
+
+        async def elapsed() -> None:
+            nonlocal event, alert_label
+            await asyncio.sleep(max(0.0, (due - utc_now()).total_seconds()))
+            with closing(DemoReminder(storage_root)) as checker:
+                event = checker.evaluate_alert()
+            if event and event.status == ReminderStatus.UNCONFIRMED:
+                alert_label = (
+                    "Unconfirmed reminder saved. Sync when connected to check the caregiver alert."
+                )
+                render()
+                if origin and not card and not editing_contact:
+                    await sync_alert()
+            else:
+                render()
+
+        deadline_task = asyncio.create_task(elapsed())
+
+    async def edit_contact() -> None:
+        nonlocal editing_contact
+        editing_contact = True
+        render()
+
+    async def save_contact() -> None:
+        await update_alert(save=True)
+
+    async def sync_alert() -> None:
+        await update_alert(save=False)
+
+    async def update_alert(*, save: bool) -> None:
+        nonlocal event, origin, enter_origin, alert_syncing, alert_label, editing_contact
+        if busy or alert_syncing:
+            return
+        event = demo.evaluate_alert()
+        if enter_origin:
+            origin = load_backend_origin(origin_field.value)
+        if not origin:
+            enter_origin = True
+            alert_label = "Enter the development backend HTTPS address to sync."
+            render()
+            return
+        api = CaresaarApiClient(origin, timeout_seconds=15)
+        phone, consent = (contact_phone.value or "").strip(), bool(opt_in.value)
+        if save and not (
+            phone.startswith("+")
+            and phone[1:].isascii()
+            and phone[1:].isdigit()
+            and 8 <= len(phone) <= 16
+        ):
+            alert_label = "Enter a valid international phone number."
+            render()
+            return
+        alert_syncing = True
+        alert_label = "Checking caregiver alert…"
+        render()
+
+        def update() -> str:
+            worker = DemoReminder(storage_root)
+            try:
+                if save:
+                    binding = worker.bind_alert(api)
+                    api.register_caregiver(
+                        str(binding.patient_id),
+                        "DEMO primary caregiver",
+                        phone,
+                        whatsapp_opt_in_at=utc_now() if consent else None,
+                    )
+                    return (
+                        "Test caregiver saved."
+                        if consent
+                        else "Test caregiver saved without WhatsApp opt-in."
+                    )
+                return worker.sync_alert(api)
+            finally:
+                worker.close()
+
+        try:
+            alert_label = await asyncio.to_thread(update)
+            if save:
+                editing_contact = False
+                contact_phone.value = ""
+                opt_in.value = False
+        except ClientError as exc:
+            alert_label = (
+                "Backend unreachable. Reminder actions stay on this device. Sync after reconnect."
+                if exc.kind == ErrorKind.NETWORK_UNAVAILABLE
+                else f"Caregiver alert unavailable. {exc.message}"
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            alert_label = "Caregiver alert unavailable. Could not read the saved or server record."
+        finally:
+            alert_syncing = False
             render()
 
     async def prepare() -> None:
@@ -345,6 +470,7 @@ async def show_reminder_demo(page: ft.Page) -> None:
         try:
             action = demo.acknowledge if taken else demo.snooze
             event = await asyncio.to_thread(action, shown.event_id)
+            watch_deadline()
             card = None
             speaking = False
             message = ""
@@ -401,14 +527,21 @@ async def show_reminder_demo(page: ft.Page) -> None:
                 pass  # Activity detachment also releases native audio resources.
 
     async def on_resume(e: ft.AppLifecycleStateChangeEvent) -> None:
+        nonlocal event
         if e.state == ft.AppLifecycleState.PAUSE and card:
             await stop_voice()
         if e.state == ft.AppLifecycleState.RESUME:
+            event = demo.evaluate_alert()
+            watch_deadline()
             await reconcile()
             await notification_tap()
             render()
+            if origin and event and event.status == ReminderStatus.UNCONFIRMED and not card and not editing_contact:
+                await sync_alert()
 
     async def close() -> None:
+        if deadline_task:
+            deadline_task.cancel()
         demo.close()
 
     if native is not None:
@@ -416,6 +549,8 @@ async def show_reminder_demo(page: ft.Page) -> None:
         page.on_app_lifecycle_state_change = on_resume
     page.on_close = close
     page.add(content)
+    event = demo.evaluate_alert()
+    watch_deadline()
     render()
     await check_status()
     await notification_tap()

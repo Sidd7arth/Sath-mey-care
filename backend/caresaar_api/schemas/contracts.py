@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import Enum
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
 WALL_CLOCK_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -94,7 +94,14 @@ class CaregiverCreate(StrictModel):
     display_name: str = Field(..., min_length=1, max_length=120)
     phone_e164: str = Field(..., min_length=8, max_length=16)
     is_primary: bool = True
-    whatsapp_opt_in_at: datetime | None = None
+    whatsapp_opt_in_at: AwareDatetime | None = None
+
+    @field_validator("whatsapp_opt_in_at")
+    @classmethod
+    def _check_recorded_opt_in(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value > datetime.now(UTC):
+            raise ValueError("WhatsApp opt-in must already be recorded.")
+        return value
 
     @field_validator("phone_e164")
     @classmethod
@@ -204,12 +211,12 @@ class ReminderEventSyncItem(StrictModel):
     event_id: UUID
     patient_id: UUID
     schedule_id: UUID
-    scheduled_at_utc: datetime
+    scheduled_at_utc: AwareDatetime
     scheduled_local_time: str = Field(..., min_length=1, max_length=64)
     status: ReminderStatus
-    acknowledged_at: datetime | None = None
-    snoozed_until: datetime | None = None
-    unconfirmed_at: datetime | None = None
+    acknowledged_at: AwareDatetime | None = None
+    snoozed_until: AwareDatetime | None = None
+    unconfirmed_at: AwareDatetime | None = None
     idempotency_key: str = Field(..., min_length=8, max_length=128)
 
 

@@ -39,6 +39,7 @@ All error responses use a consistent JSON shape without leaking raw upstream sec
 | GET | `/api/v1/patients/:id/schedule` | Retrieve cloud schedule | Implemented (Phase 5) |
 | POST | `/api/v1/reminder-events` | Synchronize local reminder events/acknowledgements | Implemented (Phase 5) |
 | GET | `/api/v1/patients/:id/reminder-events` | List synchronized reminder events for a patient | Implemented (Phase 5) |
+| POST | `/api/v1/development/reminder-demo/approval` | Bind an approved synthetic occurrence to an isolated development patient and schedule | Development with local authentication only |
 | POST | `/api/v1/schedules/:id/tts` | Synthesize neutral reminder audio via Google Cloud TTS | Implemented (Phase 6) |
 | POST | `/api/v1/caregivers` | Register or update primary family caregiver contact | Implemented (Phase 7) |
 | GET | `/api/v1/patients/:id/caregiver` | Retrieve patient's primary caregiver contact | Implemented (Phase 7) |
@@ -56,3 +57,13 @@ The app sends the access token as a bearer token to the patient endpoints. `POST
 `POST /api/v1/schedules/{schedule_id}/tts` accepts a local `HH:MM` and `en`, `en-IN`, `hi` or `hi-IN`. For a patient schedule, the backend checks the actor's access, the active schedule and its approved time. The response includes `schedule_id`, `schedule_version`, `local_time`, `language_code`, `announcement_text`, and `available`. A successful synthesis includes base64 MP3 audio. An unavailable provider returns `available: false` and an `error_code`.
 
 The isolated Android DEMO stores its original local schedule ID, `reminder-demo-schedule`. For speech it uses the reserved fixture UUID `2e2a6e67-67bb-48cd-972f-11c11d7b6fb2` with the development actor `reminder-demo`. This fixture is available only under development with local authentication. The server supplies the fixed version-one practice instruction and uses the normal Google TTS adapter. The phone requests the approved SQLite time and patient language, verifies the returned phrase and metadata, and caches the clip under its local schedule ID.
+
+### Caregiver escalation
+
+Caregiver registration accepts an optional timezone-aware `whatsapp_opt_in_at`. Omission leaves consent unrecorded. The backend clears opt-in timestamps that older registration code inferred from contact creation. Both escalation and the development test-send route check the primary caregiver's recorded opt-in.
+
+Reminder sync checks patient access, the occurrence identity, schedule and deadline. The default deadline is 45 minutes from the scheduled time or 15 minutes from a snoozed time. An offline acknowledgement takes precedence over an earlier unconfirmed action for the same occurrence. A durable reservation prevents a second provider call after concurrent uploads, a lost response or a process restart.
+
+The notifications endpoint returns `request_status`, nullable `delivery_status`, an optional safe `error_code`, and `mocked`. The app displays `ACCEPTED` as submitted. `PENDING` means the submission outcome is unconfirmed. Configuration or consent failures carry a reason. Verified Meta callbacks supply sent, delivered, read or failed. POST callbacks require an `X-Hub-Signature-256` HMAC over the raw body using `WHATSAPP_APP_SECRET`. The subscription challenge uses the separate `WHATSAPP_WEBHOOK_VERIFY_TOKEN`.
+
+The opt-in DEMO binds its SQLite approval via `POST /api/v1/development/reminder-demo/approval` with `occurrence_id`, `scheduled_at`, and `approved_at`. The returned patient, schedule and event UUIDs identify the same approval on retry. This path creates fixed synthetic records under a dedicated development actor. It leaves caregiver registration and consent to the tester. The DEMO uses the normal reminder sync, notification-attempt and webhook endpoints. Its records stay in the development backend's SQLite store.

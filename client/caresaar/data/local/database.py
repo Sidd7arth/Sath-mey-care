@@ -20,7 +20,11 @@ from caresaar.domain.model.models import (
     ReminderEvent,
     ReminderStatus,
 )
-from caresaar.scheduling.state.state_machine import validate_transition
+from caresaar.scheduling.state.state_machine import (
+    EscalationPolicy,
+    is_eligible_for_unconfirmed_escalation,
+    validate_transition,
+)
 
 _SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -430,6 +434,7 @@ class LocalDatabase:
         self,
         event_id: str,
         unconfirmed_at: datetime | None = None,
+        policy: EscalationPolicy | None = None,
     ) -> ReminderEvent:
         """Transition overdue unacknowledged event to UNCONFIRMED and queue caregiver escalation."""
         ts = unconfirmed_at or utc_now()
@@ -442,8 +447,9 @@ class LocalDatabase:
             if row is None:
                 raise KeyError(f"Reminder event not found: {event_id}")
             current_status = ReminderStatus(row["status"])
-            if current_status == ReminderStatus.UNCONFIRMED:
-                return self._row_to_reminder(row)
+            current = self._row_to_reminder(row)
+            if not is_eligible_for_unconfirmed_escalation(current, ts, policy or EscalationPolicy()):
+                return current
             validate_transition(current_status, ReminderStatus.UNCONFIRMED)
 
             self._conn.execute(
@@ -689,7 +695,7 @@ class LocalDatabase:
 
     def list_pending_outbox(self) -> list[OutboxOperation]:
         rows = self._conn.execute(
-            "SELECT * FROM sync_outbox WHERE status = ? ORDER BY created_at_utc ASC",
+            "SELECT * FROM sync_outbox WHERE status = ? ORDER BY rowid ASC",
             (OutboxStatus.PENDING.value,),
         ).fetchall()
         return [
