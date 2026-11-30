@@ -49,3 +49,10 @@ All error responses use a consistent JSON shape without leaking raw upstream sec
 The Android sign-up and sign-in requests take `email` and `password`. A session contains `user_id` and `access_token`, and both endpoints use `Cache-Control: no-store`. Sign-up returns JSON `null` when Supabase accepts the request without starting a session. The app then prompts the user to check their email for confirmation before signing in. When `SUPABASE_AUTH_REDIRECT_URL` is configured, the backend supplies it to Supabase on sign-up as `redirect_to`. Supabase must allow the exact URL. The public landing page gives sign-in instructions and clears callback values in the browser. Confirmation status is determined by Supabase during sign-in.
 
 The app sends the access token as a bearer token to the patient endpoints. `POST /api/v1/patients/me` accepts the same fields as `POST /api/v1/patients`. Both `/patients/me` methods look up the authenticated user's own profile. If the user already owns multiple profiles, they return the earliest one.
+
+
+### Reminder speech
+
+`POST /api/v1/schedules/{schedule_id}/tts` accepts a local `HH:MM` and `en`, `en-IN`, `hi` or `hi-IN`. For a patient schedule, the backend checks the actor's access, the active schedule and its approved time. The response includes `schedule_id`, `schedule_version`, `local_time`, `language_code`, `announcement_text`, and `available`. A successful synthesis includes base64 MP3 audio. An unavailable provider returns `available: false` and an `error_code`.
+
+The isolated Android DEMO stores its original local schedule ID, `reminder-demo-schedule`. For speech it uses the reserved fixture UUID `2e2a6e67-67bb-48cd-972f-11c11d7b6fb2` with the development actor `reminder-demo`. This fixture is available only under development with local authentication. The server supplies the fixed version-one practice instruction and uses the normal Google TTS adapter. The phone requests the approved SQLite time and patient language, verifies the returned phrase and metadata, and caches the clip under its local schedule ID.

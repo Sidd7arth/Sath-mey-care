@@ -22,16 +22,19 @@ public final class AlarmPlugin implements FlutterPlugin, ActivityAware, NewInten
     private ActivityPluginBinding activityBinding;
     private MethodChannel channel;
     private String tappedId;
+    private ReminderVoice voice;
 
     @Override
     public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
+        voice = new ReminderVoice(context);
         channel = new MethodChannel(binding.getBinaryMessenger(), "org.caresaar.reminders/alarm");
         channel.setMethodCallHandler(this::onMethodCall);
     }
 
     @Override
     public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        voice.stop();
         channel.setMethodCallHandler(null);
         channel = null;
     }
@@ -45,6 +48,7 @@ public final class AlarmPlugin implements FlutterPlugin, ActivityAware, NewInten
 
     @Override
     public void onDetachedFromActivity() {
+        voice.stop();
         if (activityBinding != null) {
             activityBinding.removeOnNewIntentListener(this);
             activityBinding = null;
@@ -119,6 +123,23 @@ public final class AlarmPlugin implements FlutterPlugin, ActivityAware, NewInten
                             context, id, trigger.longValue(), utc, path));
                     break;
                 }
+                case "cancel": {
+                    String id = call.argument("id");
+                    if (!validId(id)) throw new IllegalArgumentException("Invalid occurrence.");
+                    ReminderAlarmReceiver.cancel(context, id);
+                    result.success(null);
+                    break;
+                }
+                case "playClip":
+                    voice.playFile(call.argument("path"), result);
+                    break;
+                case "systemSpeech":
+                    voice.speak(call.argument("text"), call.argument("language"), result);
+                    break;
+                case "stopVoice":
+                    voice.stop();
+                    result.success(null);
+                    break;
                 case "requestNotifications":
                     if (Build.VERSION.SDK_INT >= 33) {
                         activity().requestPermissions(

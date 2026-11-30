@@ -108,6 +108,10 @@ def create_app(
         repo=resolved_repo,
         supabase_sync=resolved_supabase,
         tts_service=TtsService(resolved_tts),
+        reminder_demo=(
+            resolved_settings.app_env == "development"
+            and resolved_settings.auth_mode == "dev_local"
+        ),
         escalation_service=escalation_service,
     )
     app.state.caregiver_controller = CaregiverController(

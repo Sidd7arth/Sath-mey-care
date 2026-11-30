@@ -85,6 +85,15 @@ Omit the `reminder-demo.txt` asset from regular builds. Use a fresh test install
 4. Enable airplane mode and press Home. Record when the single generic Caresaar notification appears. Tap it and confirm that the app opens **DEMO Medicine**, the practice instruction, and the same IST schedule time. The app can show Android's notification post time after returning to the DEMO screen.
 5. If background delivery is unavailable, wait until the scheduled time, open Caresaar, and tap **Open due reminder in foreground**. Record the on-screen opening time and the platform limitation.
 
+### Offline voice, snooze and acknowledgement
+
+Use the same DEMO installation and approved occurrence. Install updates with `adb install -r` to preserve the app-private database.
+
+1. While online, tap **Prepare speech online**. Use a development backend with `APP_ENV=development`, `AUTH_MODE=dev_local`, and Google Cloud TTS configured. Supply its HTTPS origin in the build's `backend-url.txt` or enter it when the DEMO screen asks. Wait for **Speech saved for offline playback**.
+2. Enable airplane mode. At the due time tap the Android notification, or use **Open due reminder in foreground**. The card attempts automatic playback once for this due time. **Speak again / फिर सुनें** replays it. Android uses a locally installed voice in the patient's language if the clip is missing or cannot play. The card reports the voice source or shows **Voice unavailable**.
+3. Tap **Snooze / बाद में याद दिलाएँ**. The DEMO interval is one minute. Close and reopen Caresaar, check the displayed IST time, and open the reminder again when due. Android's inexact delivery and idle throttling can delay the second notification.
+4. Tap **Medicine Taken / दवा ले ली** and reopen Caresaar. The acknowledgement time is visible. Each action and its pending sync entry are committed together in SQLite. The synthetic profile keeps its outbox local.
+
 ## Database migrations
 
 Supabase PostgreSQL migrations live in [supabase/migrations/0001_initial_schema.sql](supabase/migrations/0001_initial_schema.sql) and include Row Level Security (RLS) policies scoping records to the owning patient user or linked caregiver user. Apply this SQL file in your Supabase SQL Editor before enabling cloud sync. Profile setup currently saves to the backend's SQLite database and the phone.

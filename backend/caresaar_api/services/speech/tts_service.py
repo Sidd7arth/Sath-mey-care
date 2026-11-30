@@ -33,18 +33,23 @@ def build_neutral_announcement(
     food_instruction: str | None,
     local_time: str,
     language: str,
+    dose_instruction: str | None = None,
 ) -> str:
     """Construct neutral reminder text strictly from confirmed schedule attributes."""
     details = " ".join(part for part in (medicine_name, strength, formulation) if part).strip()
     if language.startswith("hi"):
         food_hi = _FOOD_HI.get(food_instruction or "", "")
         food_clause = f" {food_hi}" if food_hi else ""
+        if dose_instruction:
+            return f"{patient_name} जी, {local_time}। {details}। {dose_instruction}{food_clause}"
         return (
             f"{patient_name} जी, {local_time} का समय हो गया है। "
             f"कृपया {details}{food_clause} लें।"
         )
     food_en = _FOOD_EN.get(food_instruction or "", "")
     food_clause = f" {food_en}" if food_en else ""
+    if dose_instruction:
+        return f"Reminder for {patient_name} at {local_time}. {details}. {dose_instruction} {food_en}".strip()
     return f"Reminder for {patient_name}. It is {local_time}. Please take {details}{food_clause}."
 
 
@@ -77,6 +82,7 @@ class TtsService:
         local_time: str,
         language: str,
         schedule_version: int,
+        dose_instruction: str | None = None,
     ) -> SynthesizedScheduleAudio:
         lang_code = "hi-IN" if language.startswith("hi") else "en-IN"
         text = build_neutral_announcement(
@@ -87,6 +93,7 @@ class TtsService:
             food_instruction=food_instruction,
             local_time=local_time,
             language=lang_code,
+            dose_instruction=dose_instruction,
         )
         phrase_hash = compute_phrase_hash(text, lang_code, schedule_version)
         asset = await self._provider.synthesize(TtsInput(text=text, language_code=lang_code))

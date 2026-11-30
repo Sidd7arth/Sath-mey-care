@@ -6,7 +6,8 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from caresaar.audio.playback.player import OfflineReminderAudioManager
+from caresaar.audio.playback.player import AudioPlaybackBackend, OfflineReminderAudioManager
+from caresaar.core.network.api_client import CaresaarApiClient
 from caresaar.core.time.clock import DEFAULT_TIMEZONE, ensure_iana_timezone, utc_now
 from caresaar.data.local.database import LocalDatabase
 from caresaar.domain.model.models import (
@@ -14,6 +15,7 @@ from caresaar.domain.model.models import (
     MedicationSchedule,
     PatientProfile,
     ReminderEvent,
+    ReminderStatus,
 )
 from caresaar.feature.reminders.presenter import ReminderCardView, ReminderExperiencePresenter
 from caresaar.scheduling.alarm.scheduler import LocalAlarmCoordinator, stable_occurrence_id
@@ -21,6 +23,8 @@ from caresaar.scheduling.alarm.scheduler import LocalAlarmCoordinator, stable_oc
 PATIENT_ID = "reminder-demo-patient"
 SCHEDULE_ID = "reminder-demo-schedule"
 MEDICINE_NAME = "DEMO Medicine"
+TTS_FIXTURE_UUID = "2e2a6e67-67bb-48cd-972f-11c11d7b6fb2"
+DEMO_SNOOZE_MINUTES = 1
 INSTRUCTIONS = "Practice reminder only. No medicine is needed."
 
 
@@ -40,12 +44,11 @@ def draft_due_time(now: datetime) -> datetime:
 
 
 class DemoReminder:
-    def __init__(self, storage: Path) -> None:
+    def __init__(self, storage: Path, playback: AudioPlaybackBackend | None = None) -> None:
         self.database_path = storage / "reminder-demo" / "reminders.sqlite3"
         self._db = LocalDatabase(self.database_path)
-        self._presenter = ReminderExperiencePresenter(
-            self._db, OfflineReminderAudioManager(self._db, self.database_path.parent / "audio")
-        )
+        self._audio = OfflineReminderAudioManager(self._db, self.database_path.parent / "audio", playback)
+        self._presenter = ReminderExperiencePresenter(self._db, self._audio)
 
     def close(self) -> None:
         self._db.close()
@@ -58,7 +61,7 @@ class DemoReminder:
         return stable_occurrence_id(SCHEDULE_ID, due.date(), due.strftime("%H:%M"), 1)[0]
 
     def occurrence(self) -> ReminderEvent | None:
-        events = self._db.list_upcoming_events(PATIENT_ID)
+        events = self._db.list_upcoming_events(PATIENT_ID, statuses=tuple(ReminderStatus))
         if events:
             return events[0]
 
@@ -105,12 +108,65 @@ class DemoReminder:
             raise RuntimeError("The approved DEMO occurrence could not be saved.")
         return event
 
-    def open_due(self, occurrence_id: str, now: datetime | None = None) -> ReminderCardView | None:
+    def speech_context(self) -> tuple[str, int, str, str]:
+        event = self.occurrence()
+        patient = self._db.get_primary_patient()
+        if event is None or patient is None or patient.id != PATIENT_ID:
+            raise ValueError("Approve the DEMO schedule before preparing speech.")
+        row = self._db.get_reminder_payload(event.id)
+        if (
+            not row
+            or not row["is_active"]
+            or row["med_name"] != MEDICINE_NAME
+            or row["dose_instruction"] != INSTRUCTIONS
+        ):
+            raise ValueError("This occurrence does not match the approved DEMO instruction.")
+        return (
+            event.schedule_id,
+            row["schedule_version"],
+            event.scheduled_local_time[11:16],
+            patient.preferred_language,
+        )
+
+    def has_cached_speech(self) -> bool:
+        return self._audio.cached_path(*self.speech_context()) is not None
+
+    def prepare_speech(self, api: CaresaarApiClient) -> Path | None:
+        schedule_id, version, hh_mm, lang = self.speech_context()
+        if lang == "hi":
+            text = f"DEMO जी, {hh_mm}। {MEDICINE_NAME}। {INSTRUCTIONS}"
+        else:
+            text = f"Reminder for DEMO at {hh_mm}. {MEDICINE_NAME}. {INSTRUCTIONS}"
+        return self._audio.prefetch_schedule_audio(
+            api,
+            schedule_id=schedule_id,
+            schedule_version=version,
+            remote_id=TTS_FIXTURE_UUID,
+            local_time=hh_mm,
+            language=lang,
+            expected_text=text,
+        )
+
+    def claim_announcement(self, event: ReminderEvent) -> bool:
+        return self._db.claim_announcement(event)
+
+    def acknowledge(self, event_id: str, now: datetime | None = None) -> ReminderEvent:
+        return self._presenter.mark_medicine_taken(event_id, now)
+
+    def snooze(self, event_id: str, now: datetime | None = None) -> ReminderEvent:
+        return self._presenter.snooze(event_id, DEMO_SNOOZE_MINUTES, now)
+
+    def open_due(
+        self, occurrence_id: str, now: datetime | None = None, *, autoplay: bool = True
+    ) -> ReminderCardView | None:
         event = self.occurrence()
         if (
             event is None
             or event.id != occurrence_id
-            or event.scheduled_at_utc > (now or utc_now())
+            or event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED)
+            or (event.snoozed_until_utc or event.scheduled_at_utc) > (now or utc_now())
         ):
             return None
-        return self._presenter.open_due_reminder(event.id, autoplay=False)
+        return self._presenter.open_due_reminder(
+            event.id, language=self.speech_context()[3], autoplay=autoplay
+        )

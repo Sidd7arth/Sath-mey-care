@@ -81,6 +81,7 @@ public final class ReminderAlarmReceiver extends BroadcastReceiver {
         if (id.equals(saved.getString("id", ""))) {
             mode = saved.getString("mode", null);
             state.put("mode", mode);
+            state.put("triggerAtMs", saved.getLong("trigger", 0));
             if (saved.contains("postedAtMs")) {
                 state.put("postedAtMs", saved.getLong("postedAtMs", 0));
             }
@@ -95,8 +96,11 @@ public final class ReminderAlarmReceiver extends BroadcastReceiver {
             throw new IllegalArgumentException("A future approved DEMO occurrence is required.");
         }
         SharedPreferences saved = preferences(context);
+        if (trigger != saved.getLong("trigger", 0)) {
+            context.getSystemService(NotificationManager.class).cancel(id, 1);
+        }
         if (!saved.edit().putString("id", id).putString("utc", utc).putLong("trigger", trigger)
-                .putString("path", path).remove("postedAtMs").commit()) {
+                .putString("path", path).remove("postedAtMs").remove("mode").commit()) {
             throw new IllegalStateException("Could not persist Android alarm registration.");
         }
         PendingIntent pending = pendingAlarm(context, id, PendingIntent.FLAG_UPDATE_CURRENT);
@@ -116,6 +120,19 @@ public final class ReminderAlarmReceiver extends BroadcastReceiver {
         return mode;
     }
 
+    static void cancel(Context context, String id) {
+        PendingIntent pending = pendingAlarm(context, id, PendingIntent.FLAG_NO_CREATE);
+        if (pending != null) {
+            alarms(context).cancel(pending);
+            pending.cancel();
+        }
+        context.getSystemService(NotificationManager.class).cancel(id, 1);
+        SharedPreferences saved = preferences(context);
+        if (id.equals(saved.getString("id", ""))) {
+            saved.edit().clear().apply();
+        }
+    }
+
     private static boolean isApproved(Context context, String id, String utc, String path) {
         try {
             File database = new File(path).getCanonicalFile();
@@ -129,9 +146,9 @@ public final class ReminderAlarmReceiver extends BroadcastReceiver {
                     SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.NO_LOCALIZED_COLLATORS);
                  Cursor row = db.rawQuery(
                      "SELECT 1 FROM reminder_events AS r JOIN medication_schedules AS s "
-                     + "ON r.schedule_id = s.id WHERE r.id = ? AND r.scheduled_at_utc = ? "
+                     + "ON r.schedule_id = s.id WHERE r.id = ? AND COALESCE(r.snoozed_until_utc, r.scheduled_at_utc) = ? "
                      + "AND r.patient_id = 'reminder-demo-patient' AND s.is_active = 1 "
-                     + "AND r.status = 'PENDING'", new String[] {id, utc})) {
+                     + "AND r.status IN ('PENDING', 'SNOOZED')", new String[] {id, utc})) {
                 return row.moveToFirst();
             }
         } catch (IOException | SQLiteException ex) {

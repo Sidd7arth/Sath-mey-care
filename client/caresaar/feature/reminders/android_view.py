@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable
@@ -10,7 +11,11 @@ from pathlib import Path
 
 import flet as ft
 
+from caresaar.core.error.errors import ClientError
+from caresaar.core.network.api_client import CaresaarApiClient
 from caresaar.core.time.clock import DEFAULT_TIMEZONE, ensure_iana_timezone, utc_now
+from caresaar.domain.model.models import ReminderStatus
+from caresaar.feature.onboarding.presenter import load_backend_origin
 from caresaar.feature.reminders.demo import (
     INSTRUCTIONS,
     MEDICINE_NAME,
@@ -18,7 +23,11 @@ from caresaar.feature.reminders.demo import (
     draft_due_time,
 )
 from caresaar.feature.reminders.presenter import ReminderCardView
-from caresaar.scheduling.alarm.android import AndroidAlarmService, AndroidAlarmStatus
+from caresaar.scheduling.alarm.android import (
+    AndroidAlarmService,
+    AndroidAlarmStatus,
+    AndroidPlaybackBackend,
+)
 from caresaar.scheduling.alarm.scheduler import AlarmSpec
 
 
@@ -30,8 +39,14 @@ async def show_reminder_demo(page: ft.Page) -> None:
     if not storage:
         page.add(ft.Text("DEMO private storage is unavailable.", size=24))
         return
+    storage_root = Path(storage)
+    native: AndroidAlarmService | None = None
+    playback = None
+    if page.platform == ft.PagePlatform.ANDROID and not page.web:
+        native = AndroidAlarmService()
+        playback = AndroidPlaybackBackend(native)
     try:
-        demo = DemoReminder(Path(storage))
+        demo = DemoReminder(storage_root, playback)
         event = demo.occurrence()
     except (OSError, sqlite3.Error):
         page.add(ft.Text("DEMO private storage could not be opened.", size=24))
@@ -45,27 +60,48 @@ async def show_reminder_demo(page: ft.Page) -> None:
     message = ""
     checked_android = False
     busy = False
-    native: AndroidAlarmService | None = None
+    speaking = False
+    preparing = False
+    voice_label = ""
+    origin = load_backend_origin()
+    enter_origin = False
+    origin_field = ft.TextField(label="Development backend HTTPS address")
     content = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True, spacing=16)
 
     def local_label(value: datetime) -> str:
         return value.astimezone(tz).strftime("%d %b %Y, %H:%M:%S IST")
 
     def button(label: str, handler: Callable[[], Awaitable[None]]) -> ft.FilledButton:
-        return ft.FilledButton(label, on_click=handler, height=52, disabled=busy)
+        return ft.FilledButton(
+            label,
+            on_click=handler,
+            height=64,
+            disabled=busy,
+            style=ft.ButtonStyle(text_style=ft.TextStyle(size=20)),
+        )
 
     def render() -> None:
         content.controls = [ft.Text("DEMO · Android reminder", size=28, weight=ft.FontWeight.BOLD)]
         if card is not None and event is not None:
-            content.controls.extend([
-                ft.Text(card.medicine_name, size=36, weight=ft.FontWeight.BOLD),
-                ft.Text(card.instruction_text, size=26),
-                ft.Text(f"Scheduled for {local_label(event.scheduled_at_utc)}", size=24),
-                ft.Text(observed or "", size=18),
-                button("Back to DEMO", back),
-            ])
+            content.controls.extend(
+                [
+                    ft.Text(card.medicine_name, size=36, weight=ft.FontWeight.BOLD),
+                    ft.Text(card.instruction_text, size=26),
+                    ft.Text(
+                        f"Scheduled for {local_label(event.snoozed_until_utc or event.scheduled_at_utc)}",
+                        size=24,
+                    ),
+                    ft.Text(voice_label, size=20),
+                    button("Speak again / फिर सुनें", speak),
+                    button("Medicine Taken / दवा ले ली", acknowledge),
+                    button("Snooze / बाद में याद दिलाएँ", snooze),
+                    ft.Text("DEMO snooze interval is 1 minute.", size=18),
+                    ft.Text(observed or "", size=18),
+                    button("Back to DEMO", back),
+                ]
+            )
         else:
-            due = event.scheduled_at_utc if event else draft
+            due = (event.snoozed_until_utc or event.scheduled_at_utc) if event else draft
             content.controls.extend([
                 ft.Text(MEDICINE_NAME, size=24),
                 ft.Text(INSTRUCTIONS, size=20),
@@ -114,8 +150,23 @@ async def show_reminder_demo(page: ft.Page) -> None:
                     ft.Text("Approve to save this one-time schedule.", size=20),
                     button("Approve DEMO schedule", approve),
                 ])
-            else:
-                if native is not None:
+            elif event.status == ReminderStatus.ACKNOWLEDGED and event.acknowledged_at_utc:
+                content.controls.append(ft.Text(
+                    f"Medicine Taken / दवा ले ली · {local_label(event.acknowledged_at_utc)}", size=26
+                ))
+            elif event.status in (ReminderStatus.PENDING, ReminderStatus.SNOOZED):
+                if event.snoozed_until_utc:
+                    content.controls.append(ft.Text(f"Snoozed until {local_label(due)}", size=26))
+                cached = demo.has_cached_speech()
+                speech_state = "Speech saved for offline playback." if cached else "No cached speech."
+                content.controls.append(ft.Text(speech_state, size=20))
+                if not cached:
+                    if enter_origin:
+                        content.controls.append(origin_field)
+                    content.controls.append(button("Prepare speech online", prepare))
+                if preparing:
+                    content.controls.append(ft.Text("Preparing speech…", size=20))
+                if native is not None and event.status == ReminderStatus.PENDING:
                     content.controls.append(button("Register same occurrence twice", register))
                 content.controls.append(button("Open due reminder in foreground", foreground))
             if native is not None:
@@ -138,7 +189,7 @@ async def show_reminder_demo(page: ft.Page) -> None:
         nonlocal message
         if event is None or native is None:
             return
-        if event.scheduled_at_utc <= utc_now():
+        if (event.snoozed_until_utc or event.scheduled_at_utc) <= utc_now():
             message = "The scheduled time has passed. Open the reminder in the foreground."
             return
         spec = AlarmSpec.from_occurrence(event)
@@ -183,23 +234,87 @@ async def show_reminder_demo(page: ft.Page) -> None:
             busy = False
             render()
 
-    def open_card(occurrence_id: str, label: str) -> None:
-        nonlocal card, observed, message
+    async def prepare() -> None:
+        nonlocal message, preparing, origin, enter_origin
+        if preparing or event is None:
+            return
+        if enter_origin:
+            origin = load_backend_origin(origin_field.value)
+        if not origin:
+            enter_origin = True
+            message = "Enter the HTTPS address for the DEMO backend, then tap Prepare speech online."
+            render()
+            return
+        backend_url = origin
+        preparing = True
+        message = ""
+        render()
+
+        def download() -> bool:
+            # Use a separate connection while the due card remains available.
+            worker = DemoReminder(storage_root)
+            try:
+                api = CaresaarApiClient(backend_url, bearer_token="dev:reminder-demo")
+                return worker.prepare_speech(api) is not None
+            finally:
+                worker.close()
+
+        try:
+            saved = await asyncio.to_thread(download)
+            message = ("Speech saved for offline playback." if saved else
+                       "The backend could not prepare matching speech. The card is available offline.")
+        except (ClientError, OSError, ValueError, sqlite3.Error):
+            message = "Speech preparation failed. Check the connection and try again."
+        finally:
+            preparing = False
+            render()
+
+    async def speak() -> None:
+        nonlocal voice_label, speaking
+        shown = card
+        if shown is None or speaking or busy:
+            return
+        speaking = True
+        voice_label = "Starting voice…"
+        render()
+        try:
+            spoken = await asyncio.to_thread(demo.open_due, shown.event_id)
+            if card is shown:
+                voice_label = spoken.playback.detail if spoken else "Voice unavailable."
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            if card is shown:
+                voice_label = "Voice unavailable. You can still use this reminder."
+        finally:
+            if card is shown:
+                speaking = False
+                render()
+
+    async def open_card(occurrence_id: str, label: str) -> None:
+        nonlocal card, event, observed, message, voice_label, speaking
+        if busy or (card and card.event_id == occurrence_id):
+            return
         now = utc_now()
         try:
-            card = demo.open_due(occurrence_id, now)
-        except sqlite3.Error:
+            event = demo.occurrence()
+            card = demo.open_due(occurrence_id, now, autoplay=False)
+            automatic = bool(card and event and demo.claim_announcement(event))
+        except (ValueError, sqlite3.Error):
             card = None
             observed = None
             message = "The saved reminder could not be read from SQLite."
+            render()
             return
         message = "" if card else "The saved reminder is unavailable or has not reached its due time."
         observed = f"{label} at {local_label(now)}" if card else None
+        voice_label = "Tap Speak again to hear this reminder."
+        speaking = False
+        render()
+        if automatic:
+            await speak()
 
     async def foreground() -> None:
         if event is not None:
-            open_card(event.id, "Opened in foreground")
-        render()
+            await open_card(event.id, "Opened in foreground")
 
     async def notification_tap() -> None:
         if native is None:
@@ -209,17 +324,53 @@ async def show_reminder_demo(page: ft.Page) -> None:
         except (RuntimeError, TimeoutError, ValueError):
             return
         if occurrence_id:
-            open_card(occurrence_id, "Opened from Android notification")
+            await open_card(occurrence_id, "Opened from Android notification")
+
+    async def reconcile() -> None:
+        nonlocal message
+        if native and event:
+            try:
+                await native.reconcile(event, demo.database_path, utc_now())
+            except (RuntimeError, TimeoutError, TypeError, ValueError):
+                message = "The reminder is saved. Android alarm update is pending. Check Android status to retry."
+        await refresh_status()
+
+    async def act(taken: bool) -> None:
+        nonlocal card, event, busy, message, speaking
+        if card is None or busy:
+            return
+        shown = card
+        busy = True
+        render()
+        try:
+            action = demo.acknowledge if taken else demo.snooze
+            event = await asyncio.to_thread(action, shown.event_id)
+            card = None
+            speaking = False
+            message = ""
+            await reconcile()
+        except (ValueError, sqlite3.Error, KeyError):
+            message = "Could not save this action. Reopen the reminder and try again."
+        finally:
+            busy = False
             render()
 
+    async def acknowledge() -> None:
+        await act(True)
+
+    async def snooze() -> None:
+        await act(False)
+
     async def back() -> None:
-        nonlocal card
+        nonlocal card, speaking
         card = None
+        speaking = False
+        await stop_voice()
         await refresh_status()
         render()
 
     async def check_status() -> None:
-        await refresh_status()
+        await reconcile()
         render()
 
     async def settings(action: str) -> None:
@@ -242,21 +393,29 @@ async def show_reminder_demo(page: ft.Page) -> None:
     async def exact_alarm_settings() -> None:
         await settings("exactAlarmSettings")
 
+    async def stop_voice() -> None:
+        if native:
+            try:
+                await native.stop_voice()
+            except (RuntimeError, TimeoutError):
+                pass  # Activity detachment also releases native audio resources.
+
     async def on_resume(e: ft.AppLifecycleStateChangeEvent) -> None:
+        if e.state == ft.AppLifecycleState.PAUSE and card:
+            await stop_voice()
         if e.state == ft.AppLifecycleState.RESUME:
-            await refresh_status()
+            await reconcile()
             await notification_tap()
             render()
 
     async def close() -> None:
         demo.close()
 
-    if page.platform == ft.PagePlatform.ANDROID and not page.web:
-        native = AndroidAlarmService(on_notification_tap=notification_tap)
+    if native is not None:
+        native.on_notification_tap = notification_tap
         page.on_app_lifecycle_state_change = on_resume
     page.on_close = close
     page.add(content)
     render()
-    await refresh_status()
-    render()
+    await check_status()
     await notification_tap()

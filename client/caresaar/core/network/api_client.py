@@ -161,6 +161,7 @@ class RemoteMedicationSearchResponse(BaseModel):
 
 
 class RemoteScheduleTts(BaseModel):
+    local_time: str | None = None
     schedule_id: str
     schedule_version: int
     phrase_hash: str

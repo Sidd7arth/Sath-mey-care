@@ -79,3 +79,104 @@ def test_approved_demo_occurrence_persists_before_duplicate_registration(tmp_pat
         assert not card.playback.played
     finally:
         demo.close()
+
+
+def test_snooze_reopen_then_acknowledge_same_occurrence(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    from caresaar.data.local.database import LocalDatabase
+    from caresaar.domain.model.models import ReminderStatus
+    from caresaar.scheduling.alarm.scheduler import LocalAlarmCoordinator
+
+    now = datetime(2026, 11, 30, 9, 10, tzinfo=UTC)
+    due = draft_due_time(now)
+    alarms = InMemoryAlarmBackend()
+    with closing(DemoReminder(tmp_path)) as demo:
+        event = demo.approve(due, now)
+        assert demo.claim_announcement(event)
+        assert not demo.claim_announcement(event)
+        snoozed = demo.snooze(event.id, due)
+        target = due + timedelta(minutes=1)
+        assert snoozed.snoozed_until_utc == target
+        assert demo.snooze(event.id, due + timedelta(seconds=1)) == snoozed
+
+    with closing(DemoReminder(tmp_path)) as demo:
+        assert demo.occurrence() == snoozed
+        assert demo.open_due(event.id, target - timedelta(microseconds=1)) is None
+        card = demo.open_due(event.id, target)
+        assert card and card.instruction_text == INSTRUCTIONS
+        assert INSTRUCTIONS in card.announcement_text
+        assert demo.claim_announcement(snoozed)
+        assert not demo.claim_announcement(snoozed)
+        with closing(LocalDatabase(demo.database_path)) as db:
+            coordinator = LocalAlarmCoordinator(db, alarms)
+            coordinator.schedule_for_patient(PATIENT_ID, from_utc=now)
+            coordinator.restore_after_reboot(PATIENT_ID)
+            assert list(alarms.registered) == [event.id]
+            assert alarms.registered[event.id].trigger_at_utc == target
+
+        ack = demo.acknowledge(event.id, target)
+        assert demo.acknowledge(event.id, target + timedelta(seconds=1)) == ack
+        assert ack.status == ReminderStatus.ACKNOWLEDGED
+        alarms.cancel(event.id)
+
+    with closing(DemoReminder(tmp_path)) as demo, closing(LocalDatabase(demo.database_path)) as db:
+        assert demo.occurrence() == ack
+        assert demo.open_due(event.id, target + timedelta(days=1)) is None
+        assert not demo.claim_announcement(ack)
+        LocalAlarmCoordinator(db, alarms).schedule_for_patient(PATIENT_ID, from_utc=now)
+        assert not alarms.registered
+        assert len(db.list_pending_outbox()) == 2
+
+
+def test_failed_outbox_insert_rolls_back_both_actions(tmp_path: Path) -> None:
+    from contextlib import closing
+    from sqlite3 import IntegrityError
+
+    now = datetime(2026, 11, 30, 9, 10, tzinfo=UTC)
+    with closing(DemoReminder(tmp_path)) as demo:
+        event = demo.approve(draft_due_time(now), now)
+        with connect(demo.database_path) as connection:
+            connection.execute(
+                "CREATE TRIGGER fail_outbox BEFORE INSERT ON sync_outbox "
+                "BEGIN SELECT RAISE(ABORT, 'outbox full'); END"
+            )
+        for action in (demo.snooze, demo.acknowledge):
+            with pytest.raises(IntegrityError, match="outbox full"):
+                action(event.id, event.scheduled_at_utc)
+            assert demo.occurrence() == event
+
+
+def test_android_reconcile_retries_saved_snooze_once(tmp_path: Path) -> None:
+    import asyncio
+    from contextlib import closing
+    from unittest.mock import AsyncMock, call
+
+    from caresaar.scheduling.alarm.android import AndroidAlarmService, AndroidAlarmStatus
+
+    now = datetime(2026, 11, 30, 9, 10, tzinfo=UTC)
+    due = draft_due_time(now)
+    with closing(DemoReminder(tmp_path)) as demo:
+        event = demo.approve(due, now)
+        snoozed = demo.snooze(event.id, due)
+        path = demo.database_path
+    spec = AlarmSpec.from_occurrence(snoozed)
+    bridge = AsyncMock(spec=AndroidAlarmService)
+    stale = AndroidAlarmStatus("ready", True, True, "exact", None, int(due.timestamp() * 1000))
+    replaced = AndroidAlarmStatus(
+        "ready", True, True, "exact", None, int(spec.trigger_at_utc.timestamp() * 1000)
+    )
+    bridge.status.side_effect = [stale, stale, replaced]
+    bridge.register.side_effect = [RuntimeError("interrupted"), "exact"]
+    with pytest.raises(RuntimeError, match="interrupted"):
+        asyncio.run(AndroidAlarmService.reconcile(bridge, snoozed, path, due))
+    with closing(DemoReminder(tmp_path)) as demo:
+        stored = demo.occurrence()
+        assert stored == snoozed
+        for _ in range(2):
+            asyncio.run(AndroidAlarmService.reconcile(bridge, stored, path, due))
+        assert bridge.register.await_args_list == [call(spec, path), call(spec, path)]
+        ack = demo.acknowledge(event.id, spec.trigger_at_utc)
+        asyncio.run(AndroidAlarmService.reconcile(bridge, ack, path, spec.trigger_at_utc))
+        bridge.cancel.assert_awaited_once_with(event.id)
+        assert bridge.register.await_count == 2

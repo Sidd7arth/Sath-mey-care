@@ -77,6 +77,8 @@ class LocalAlarmCoordinator:
             self._db, patient_id, from_utc=from_utc, horizon_days=horizon_days
         )
         for event in created:
+            if event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED):
+                continue
             self._backend.schedule_exact(AlarmSpec.from_occurrence(event))
         return created
 
@@ -95,9 +97,13 @@ class LocalAlarmCoordinator:
             created.extend(
                 cls._expand_occurrences(sched=sched, from_utc=from_utc, horizon_days=horizon_days)
             )
+        persisted = []
         for event in created:
             db.upsert_reminder_event(event)
-        return created
+            stored = db.get_reminder_event(event.id)
+            if stored is not None:
+                persisted.append(stored)
+        return persisted
 
     def restore_after_reboot(self, patient_id: str) -> int:
         """Re-register persisted PENDING and SNOOZED events from SQLite after reboot/restart."""

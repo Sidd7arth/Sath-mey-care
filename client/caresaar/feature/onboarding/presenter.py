@@ -19,9 +19,9 @@ from caresaar.domain.model.models import PatientProfile
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
 
 
-def load_backend_origin() -> str | None:
+def load_backend_origin(raw_url: str | None = None) -> str | None:
     """Read the public HTTPS origin supplied by the runtime or the Android build."""
-    raw_url = os.getenv("CARESAAR_API_BASE_URL")
+    raw_url = raw_url or os.getenv("CARESAAR_API_BASE_URL")
     assets_dir = os.getenv("FLET_ASSETS_DIR")
     if not raw_url and assets_dir:
         try:
