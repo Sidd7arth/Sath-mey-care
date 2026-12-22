@@ -1,6 +1,6 @@
-# Caresaar — AI Elderly Care Companion
+# Sath-mey-care — AI Elderly Care Companion
 
-India-first care companion that turns an explicitly recorded doctor visit into a reviewed medicine routine. The client reminds the patient with a visual card and a spoken announcement, stores acknowledgement locally in SQLite, and asks the backend to WhatsApp one family caregiver when a reminder stays unacknowledged. Cloud services handle transcription, extraction, medicine lookup, speech synthesis, and WhatsApp. Already-approved reminders run from local data without a network connection at reminder time.
+A care companion that turns an explicitly recorded doctor visit into a reviewed medicine routine. The client reminds the patient with a visual card and a spoken announcement, stores acknowledgement locally in SQLite, and asks the backend to WhatsApp one family caregiver when a reminder stays unacknowledged. Cloud services handle transcription, extraction, medicine lookup, speech synthesis, and WhatsApp. Already-approved reminders run from local data without a network connection at reminder time.
 
 ## Run the hackathon submission
 
