@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -106,8 +107,17 @@ def test_retention_cleanup_deletes_expired_audio(tmp_path: Path) -> None:
     key, _ = storage.save_audio(consult.id, ".wav", b"RIFF0000WAVE")
     past = datetime.now(UTC) - timedelta(hours=2)
     repo.attach_audio(consult.id, "owner-1", key, "LINEAR16", 16000, 1.0, past)
+    orphan_key, _ = storage.save_audio(consult.id, ".WAV", b"RIFF0000WAVE")
+    orphan = storage.root_dir / orphan_key
+    os.utime(orphan, (past.timestamp(), past.timestamp()))
+    other = storage.root_dir / "unrelated.txt"
+    other.touch()
+    os.utime(other, (past.timestamp(), past.timestamp()))
 
-    purged = purge_expired_recordings(repo, storage)
-    assert purged == 1
+    with TestClient(create_app(Settings(), repo=repo, audio_storage=storage)) as client:
+        assert client.get("/health").status_code == 200
     assert not (tmp_path / "audio" / key).exists()
+    assert not orphan.exists()
+    assert other.is_file()
     assert repo.get_consultation_for_actor(consult.id, "owner-1").storage_key is None
+    assert purge_expired_recordings(repo, storage) == 0

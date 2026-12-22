@@ -31,7 +31,7 @@ Each skill describes: purpose, inputs, workflow, expected outputs, validation, a
 | SK-09 | Google TTS and visual reminder experience | Spoken/visual reminders | P0 |
 | SK-10 | Acknowledgement, retry, and escalation | Reminder lifecycle | P0 |
 | SK-11 | WhatsApp caregiver notifications | Family alerts | P0 |
-| SK-12 | Offline synchronization and data consistency | Room/Supabase synchronization | P0 |
+| SK-12 | Offline synchronization and data consistency | SQLite/Supabase synchronization | P0 |
 | SK-13 | Security, privacy, and consent review | Before release and after sensitive changes | P0 |
 | SK-14 | QA, physical-device testing, and release | Integration/release | P0 |
 | SK-15 | Daily briefing and expanded caregiver features | Post-MVP enhancements | P1 |
@@ -196,11 +196,11 @@ Do not claim tests passed if they were not run. Do not hide compile failures und
 **Purpose:** Execute approved reminders locally, including when the app is not open or network is unavailable.
 
 **Workflow:**
-1. Persist confirmed schedule and reminder occurrence in Room.
+1. Persist confirmed schedules and reminder occurrences in app-private SQLite.
 2. Check notification and exact-alarm permissions using current Android requirements.
 3. Register unique/idempotent alarms.
 4. Use BroadcastReceiver only for short delivery work.
-5. Load reminder content from Room and post notification.
+5. Check the occurrence in SQLite before posting a notification.
 6. Use WorkManager for deferred network sync/retry, not precise timing.
 7. Handle reschedule/cancel when schedule changes.
 8. Restore after reboot/app update where permitted.
@@ -279,7 +279,7 @@ Do not claim tests passed if they were not run. Do not hide compile failures und
 **Purpose:** Preserve local actions and reconcile them with cloud records.
 
 **Workflow:**
-1. Use Room as local execution store.
+1. Use app-private SQLite as the local execution store.
 2. Write local action and outbox operation in one database transaction.
 3. Use stable event/operation IDs and version numbers.
 4. Sync via WorkManager when connectivity is available.
@@ -391,7 +391,7 @@ Implement SK-06 only. Add provider interface for medicine information and image 
 ### Prompt F — Local reminder engine
 
 ```text
-Implement SK-08, SK-10, and SK-12 only. Add Room persistence, stable reminder IDs, AlarmManager scheduling, BroadcastReceiver delivery, WorkManager synchronization, acknowledgement/snooze state machine, reboot recovery where permitted, idempotency, and outbox retries. Check current Android permission/target SDK requirements. Test on a physical device and report limitations such as exact-alarm permission and force-stop behavior.
+Implement SK-08, SK-10, and SK-12 only. Use SQLite persistence, stable reminder IDs, AlarmManager scheduling, BroadcastReceiver delivery, WorkManager synchronization, acknowledgement/snooze state machine, reboot recovery where permitted, idempotency, and outbox retries. Check current Android permission/target SDK requirements. Test on a physical device and report limitations such as exact-alarm permission and force-stop behavior.
 ```
 
 ### Prompt G — TTS and reminder screen
@@ -447,7 +447,7 @@ When time is limited, implement in this order:
 2. Real recording + Google STT transcript.
 3. LLM extraction + schema validation + human confirmation.
 4. Medicine enrichment with honest source/fallback behavior.
-5. Room schedules + local alarm + acknowledgement.
+5. SQLite schedules, local alarms, and acknowledgement.
 6. Visual reminder + cached TTS.
 7. WhatsApp escalation.
 8. Offline sync, reboot recovery, security checks, release.

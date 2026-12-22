@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -13,6 +16,7 @@ from caresaar_api.controllers.consultation_controller import ConsultationControl
 from caresaar_api.controllers.medication_controller import MedicationController
 from caresaar_api.controllers.prescription_controller import PrescriptionController
 from caresaar_api.controllers.reminder_controller import ReminderController
+from caresaar_api.jobs.retention import run_audio_retention
 from caresaar_api.middleware.error_handler import register_exception_handlers
 from caresaar_api.middleware.request_context import RequestContextMiddleware
 from caresaar_api.repositories.consultation_repo import BackendStateRepository
@@ -64,20 +68,32 @@ def create_app(
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
     configure_logging()
+    resolved_repo = repo or BackendStateRepository(
+        Path.cwd() / ".caresaar_data" / "backend_state.db"
+    )
+    resolved_storage = audio_storage or PrivateAudioStorage()
+    resolved_supabase = supabase_sync or SupabaseCloudSyncAdapter(resolved_settings)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        retention = asyncio.create_task(run_audio_retention(resolved_repo, resolved_storage))
+        mirror = asyncio.create_task(resolved_supabase.run(resolved_repo))
+        try:
+            yield
+        finally:
+            retention.cancel()
+            mirror.cancel()
+            await asyncio.gather(retention, mirror, return_exceptions=True)
 
     app = FastAPI(
         title="Caresaar Companion API",
         version="0.1.0",
         docs_url="/docs" if resolved_settings.app_env != "production" else None,
         redoc_url=None,
+        lifespan=lifespan,
     )
     app.dependency_overrides[get_settings] = lambda: resolved_settings
 
-    resolved_repo = repo or BackendStateRepository(
-        Path.cwd() / ".caresaar_data" / "backend_state.db"
-    )
-    resolved_storage = audio_storage or PrivateAudioStorage()
-    resolved_supabase = supabase_sync or SupabaseCloudSyncAdapter(resolved_settings)
     resolved_stt: SpeechToTextProvider = stt_provider or GoogleSttAdapter(resolved_settings)
     resolved_llm: LanguageModelProvider = llm_provider or build_llm_provider(resolved_settings)
     resolved_med: MedicationSearchProvider = (
@@ -106,7 +122,6 @@ def create_app(
     )
     app.state.reminder_controller = ReminderController(
         repo=resolved_repo,
-        supabase_sync=resolved_supabase,
         tts_service=TtsService(resolved_tts),
         reminder_demo=(
             resolved_settings.app_env == "development"

@@ -68,7 +68,6 @@ class Settings:
     google_cloud_project_id: str = ""
     google_application_credentials: str = field(default="", repr=False)
     google_stt_language_codes: tuple[str, ...] = ("hi-IN", "en-IN")
-    google_tts_language_code: str = "hi-IN"
 
     llm_provider: str = "gemini"
     llm_api_key: str = field(default="", repr=False)
@@ -84,7 +83,6 @@ class Settings:
 
     medicine_search_provider: str = "DEMO"
     medicine_search_api_key: str = field(default="", repr=False)
-    audio_storage_bucket: str = ""
 
     def __post_init__(self) -> None:
         redirect = self.supabase_auth_redirect_url
@@ -112,17 +110,19 @@ class Settings:
             if bool(self.supabase_url and self.supabase_service_role_key)
             else "unconfigured",
             "google_stt": "configured"
-            if bool(self.google_cloud_project_id and self.google_application_credentials)
+            if bool(self.google_cloud_project_id and self.google_application_credentials
+                    and Path(self.google_application_credentials).is_file())
             else "unconfigured",
             "google_tts": "configured"
-            if bool(self.google_cloud_project_id and self.google_application_credentials)
+            if bool(self.google_cloud_project_id and self.google_application_credentials
+                    and Path(self.google_application_credentials).is_file())
             else "unconfigured",
             "llm": "configured"
             if bool(self.llm_provider and self.llm_api_key)
             else "unconfigured",
             "medicine_search": "demo_mode"
-            if self.medicine_search_provider.upper() == "DEMO"
-            else ("configured" if bool(self.medicine_search_api_key) else "unconfigured"),
+            if self.medicine_search_provider.lower() == "demo" and self.app_env == "development"
+            else ("configured" if self.medicine_search_provider.lower() == "openfda" else "unconfigured"),
             "whatsapp": "configured"
             if bool(
                 self.whatsapp_access_token
@@ -144,12 +144,16 @@ def load_settings(env_file: Path | None = None) -> Settings:
             load_dotenv(dotenv_path=repo_env, override=False)
 
     raw_env = (_clean_env("APP_ENV") or _clean_env("NODE_ENV", "development")).lower()
-    app_env: AppEnv = raw_env if raw_env in _VALID_ENVS else "development"  # type: ignore[assignment]
+    if raw_env not in _VALID_ENVS:
+        raise ValueError("APP_ENV must be development, staging, or production")
+    app_env: AppEnv = raw_env  # type: ignore[assignment]
 
     raw_auth = _clean_env("AUTH_MODE", "dev_local").lower()
-    auth_mode: AuthMode = raw_auth if raw_auth in _VALID_AUTH_MODES else "dev_local"  # type: ignore[assignment]
-    if app_env == "production" and auth_mode == "dev_local":
-        raise ValueError("AUTH_MODE=dev_local is forbidden when APP_ENV=production")
+    if raw_auth not in _VALID_AUTH_MODES:
+        raise ValueError("AUTH_MODE must be dev_local or supabase")
+    auth_mode: AuthMode = raw_auth  # type: ignore[assignment]
+    if app_env != "development" and auth_mode == "dev_local":
+        raise ValueError("AUTH_MODE=dev_local requires APP_ENV=development")
 
     port_str = _clean_env("PORT", "8000")
     try:
@@ -179,7 +183,6 @@ def load_settings(env_file: Path | None = None) -> Settings:
         google_stt_language_codes=_parse_language_codes(
             _clean_env("GOOGLE_STT_LANGUAGE_CODES", "hi-IN,en-IN")
         ),
-        google_tts_language_code=_clean_env("GOOGLE_TTS_LANGUAGE_CODE", "hi-IN"),
         llm_provider=_clean_env("LLM_PROVIDER", "gemini"),
         llm_api_key=_clean_env("LLM_API_KEY"),
         llm_model=_clean_env("LLM_MODEL"),
@@ -192,7 +195,6 @@ def load_settings(env_file: Path | None = None) -> Settings:
         whatsapp_webhook_verify_token=_clean_env("WHATSAPP_WEBHOOK_VERIFY_TOKEN"),
         medicine_search_provider=_clean_env("MEDICINE_SEARCH_PROVIDER", "DEMO"),
         medicine_search_api_key=_clean_env("MEDICINE_SEARCH_API_KEY"),
-        audio_storage_bucket=_clean_env("AUDIO_STORAGE_BUCKET"),
     )
 
 

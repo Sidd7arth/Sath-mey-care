@@ -12,7 +12,7 @@ The Android app is the primary experience for the elderly patient. It owns user-
 
 The backend is the trusted integration boundary. It owns Google Cloud credentials, LLM credentials, medication search credentials, WhatsApp credentials, request validation, AI orchestration, external API calls, cloud persistence, and caregiver escalation.
 
-Supabase PostgreSQL stores cloud records. Android Room stores the data required to deliver already-approved reminders offline. The local schedule is authoritative for immediate device execution; the backend/cloud record is used for synchronization, remote processing, audit, and notification workflows.
+Python's SQLite module stores the data required to deliver already-approved reminders offline. Backend SQLite holds consultation, approval, reminder and audit records used by FastAPI. A durable outbox mirrors approved schedules and reminder updates to Supabase PostgreSQL when configured. The phone's approved schedule is authoritative for immediate device execution.
 
 The product does not run an always-on AI loop. Android scheduled APIs wake the app for discrete reminder work. The system is best-effort within Android permissions and device behavior, not a guarantee of unrestricted 24/7 execution.
 
@@ -89,7 +89,7 @@ client/caresaar/
 │   ├── time/            # Clock, timezone helpers
 │   └── ui/              # Shared theme, typography, components
 ├── data/
-│   ├── local/           # Room database, DAO, entities
+│   ├── local/           # SQLite database and persistence
 │   ├── remote/          # API DTOs and API service interfaces
 │   ├── repository/      # Implementations and synchronization
 │   └── sync/            # Outbox, retry, conflict handling
@@ -145,14 +145,14 @@ Do not initiate microphone capture from background receivers, notifications, ala
 ### 5.3 Local reminder engine
 
 Responsibilities:
-- Persist approved schedules and reminder event IDs in Room.
+- Persist approved schedules and reminder event IDs in app-private SQLite.
 - Convert each due time to a correctly scoped alarm request.
 - Schedule/cancel alarms idempotently.
-- Receive alarm broadcasts and load the reminder payload from Room.
+- Receive alarm broadcasts and check the approved occurrence in SQLite before posting a generic notification.
 - Post a notification with a PendingIntent to open the reminder screen.
 - Start short audio playback only in a platform-appropriate user-visible context and respect Android execution/audio restrictions.
-- Handle acknowledgement/snooze actions and update Room immediately.
-- Use WorkManager for remote synchronization and retries.
+- Handle acknowledgement and snooze actions and write them to SQLite immediately.
+- Drain saved actions while the app is open. WorkManager synchronization is planned for closed-app operation.
 - Restore future alarms after reboot or app update where permitted.
 
 Do not perform network calls, LLM work, image lookup, or long-running operations inside a BroadcastReceiver.
@@ -271,7 +271,7 @@ Every adapter must normalize errors, use timeouts, and redact sensitive request/
 
 ## 7. Data model
 
-The following is a logical starting point. Implement as SQL migrations and adjust field types after reviewing Supabase/PostgreSQL and Room requirements.
+The following is a logical starting point. The actual storage definitions are the Supabase migrations and the backend and phone SQLite schemas.
 
 ### 7.1 Core entities
 
@@ -373,9 +373,9 @@ The following is a logical starting point. Implement as SQL migrations and adjus
 
 Avoid retaining unnecessary transcript/audio copies in audit records.
 
-### 7.2 Local Room tables
+### 7.2 Local SQLite tables
 
-Room should contain at least:
+SQLite should contain at least:
 - Patient profile/cache.
 - Confirmed medication records.
 - Confirmed medication schedules.
@@ -463,7 +463,7 @@ sequenceDiagram
     API-->>App: Enriched candidates with sources
     User->>App: Review and confirm
     App->>DB: Save confirmed cloud records
-    App->>App: Persist confirmed schedules in Room
+    App->>App: Persist confirmed schedules in SQLite
     App->>App: Register local alarms
 ```
 
@@ -473,19 +473,19 @@ sequenceDiagram
 sequenceDiagram
     participant Alarm as Android AlarmManager
     participant Receiver as Reminder Receiver
-    participant Room as Room Database
+    participant LocalDB as Local SQLite
     participant App as Reminder UI / Notification
-    participant Sync as WorkManager
+    participant Sync as Outbox sync
     participant API as Backend
     participant WA as WhatsApp Cloud API
     actor Patient
     actor Caregiver
 
     Alarm->>Receiver: Scheduled occurrence fires
-    Receiver->>Room: Load local event and medicine data
+    Receiver->>LocalDB: Check the approved occurrence
     Receiver->>App: Post reminder notification
     Patient->>App: Tap Medicine Taken
-    App->>Room: Persist ACKNOWLEDGED immediately
+    App->>LocalDB: Persist ACKNOWLEDGED immediately
     App->>Sync: Enqueue acknowledgement sync
     Sync->>API: Sync event when online
     Note over Alarm,App: If no acknowledgement, local retry policy advances event state
@@ -501,18 +501,18 @@ The actual design may split unconfirmed detection between local scheduling and b
 
 ### 10.1 Local-first reminder execution
 
-- Confirmed schedules are saved in Room before alarm registration.
+- Confirmed schedules are saved in app-private SQLite before alarm registration.
 - The app can show and acknowledge a reminder offline.
 - Local alarm and UI logic do not call the cloud to obtain reminder text/image at due time.
-- Acknowledgement is written to Room first, then synchronized.
+- Acknowledgement is written to SQLite first, then synchronized.
 
 ### 10.2 Outbox pattern
 
 When an offline-capable action occurs (for example, acknowledgement):
 
-1. Update the local event state in a Room transaction.
+1. Update the local event state in a SQLite transaction.
 2. Insert an outbox row with unique operation ID and payload version.
-3. Enqueue WorkManager sync.
+3. Try the saved action after the user acts or the app returns to the foreground. Closed-app sync will use WorkManager.
 4. Backend accepts idempotent operation.
 5. Mark outbox operation complete after a valid server response.
 6. Retry with bounded exponential backoff when offline/transient failure occurs.
@@ -633,9 +633,9 @@ Provide internal diagnostic screens/logs for:
 | LLM malformed/uncertain output | Validate, mark needs review, offer retry/edit; do not activate schedule. |
 | Medicine search returns weak match | Show unverified/unavailable state; no random image. |
 | TTS generation fails | Keep visual reminder; use documented system-TTS fallback if available. |
-| Network unavailable at reminder time | Execute from Room and cached assets. |
+| Network unavailable at reminder time | Execute from SQLite and cached assets. |
 | Exact-alarm permission unavailable | Explain less precise behavior or required settings; do not claim exact timing. |
-| Phone reboot | Restore future alarms from Room where platform permits. |
+| Phone reboot | Restore previously registered future alarms after checking SQLite where the platform permits. |
 | WhatsApp request fails | Record failure and retry safely; do not show success. |
 | Duplicate retry/webhook | Idempotency key prevents duplicate escalation/state changes. |
 
@@ -647,7 +647,7 @@ Provide internal diagnostic screens/logs for:
 - Timezone and local-time handling.
 - Snooze behavior.
 - Duplicate alarm prevention.
-- Room persistence and outbox replay.
+- SQLite persistence and outbox replay.
 - Schedule edit/cancel behavior.
 
 ### Android device/instrumentation tests

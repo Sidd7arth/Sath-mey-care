@@ -20,6 +20,7 @@ from caresaar.core.network.api_client import CaresaarApiClient, RemoteTranscript
 from caresaar.core.ui.android import THEME, android_theme, body, button, heading, panel, status
 from caresaar.core.ui.strings import get_strings
 from caresaar.data.local.database import LocalDatabase
+from caresaar.feature.caregiver.android_view import AndroidCaregiverSettings
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
 from caresaar.feature.medicines.presenter import MedicinesPresenter
 from caresaar.feature.onboarding.presenter import PatientSetupPresenter, load_backend_origin
@@ -66,7 +67,9 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
     review_id: str | None = None
     native_alarms: AndroidAlarmService | None = None
     reminders: AndroidPatientReminders | None = None
+    caregiver: AndroidCaregiverSettings | None = None
     offline_database: Path | None = None
+    sync_lock = asyncio.Lock()
     content = ft.Column(
         spacing=22,
         scroll=ft.ScrollMode.AUTO,
@@ -87,7 +90,7 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
             supported_locales=[ft.Locale("en", "IN"), ft.Locale("hi", "IN")],
             current_locale=ft.Locale(language, "IN"),
         )
-        for view in (reminders, review_view, consultation, history):
+        for view in (reminders, review_view, consultation, history, caregiver):
             if view is not None:
                 content.controls = [view.control]
                 page.update()
@@ -158,6 +161,7 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
                 if native_alarms is not None:
                     content.controls.append(button(strings["nav_reminder"], open_reminders, disabled=busy))
                 if signed_in:
+                    content.controls.append(button(strings["caregiver_settings"], open_caregiver, disabled=busy))
                     content.controls.append(button(strings["sync_caregiver_alerts"], sync_alerts, disabled=busy))
                     if alert_status:
                         content.controls.append(status(alert_status))
@@ -179,6 +183,20 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
             content.controls.append(button(strings[label], back_or_sign_out, disabled=busy))
         page.update()
 
+    async def close_caregiver() -> None:
+        nonlocal caregiver
+        caregiver = None
+        render()
+        await notification_tap()
+
+    async def open_caregiver() -> None:
+        nonlocal caregiver
+        if api is None or not setup or not setup.signed_in or not summary or not summary.patient:
+            return
+        caregiver = AndroidCaregiverSettings(page, api, summary.patient.id, language, close_caregiver)
+        render()
+        await caregiver.load()
+
     async def sync_alerts() -> None:
         nonlocal busy, alert_status
         if busy or not setup or not setup.signed_in:
@@ -186,12 +204,32 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
         busy = True
         render()
         try:
-            alert_status = await asyncio.to_thread(setup.sync_caregiver_alerts)
+            async with sync_lock:
+                alert_status = await asyncio.to_thread(setup.sync_caregiver_alerts)
         except (ClientError, ValueError, OSError, SQLiteError):
             alert_status = "Caregiver status unavailable. Check the connection and sign-in."
         finally:
             busy = False
             render()
+
+    async def refresh_local_routine() -> None:
+        """Reconcile the next alarms and retry queued writes when foregrounded."""
+        view = make_reminder_view()
+        if view is not None:
+            try:
+                await view.schedule()
+            except (OSError, RuntimeError, TimeoutError, TypeError, SQLiteError, ValueError):
+                # The reminders screen has permission and registration diagnostics.
+                pass
+        await sync_saved_actions()
+
+    async def sync_saved_actions() -> None:
+        async with sync_lock:
+            if setup is not None and setup.signed_in and summary and summary.patient:
+                try:
+                    await asyncio.to_thread(setup.sync_pending_actions)
+                except (OSError, SQLiteError, ClientError):
+                    pass
 
     async def change_language() -> None:
         nonlocal language
@@ -406,7 +444,9 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
         database = account_dir / "caresaar_local.db" if account_dir else offline_database
         if native_alarms is None or database is None or summary is None or summary.patient is None:
             return None
-        return AndroidPatientReminders(page, native_alarms, database, summary.patient, language, close_reminders)
+        return AndroidPatientReminders(
+            page, native_alarms, database, summary.patient, language, close_reminders, sync_saved_actions,
+        )
 
     async def show_reminders(occurrence_id: str | None = None) -> None:
         nonlocal reminders
@@ -420,7 +460,7 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
         await show_reminders()
 
     async def notification_tap(_event: ft.ControlEvent | None = None) -> None:
-        if native_alarms is None or summary is None or busy or consultation or review_view or history:
+        if native_alarms is None or summary is None or busy or consultation or review_view or history or caregiver:
             return
         try:
             occurrence_id = await native_alarms.take_notification_tap()
@@ -434,6 +474,7 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
             await consultation.on_lifecycle(event)
         elif event.state == ft.AppLifecycleState.RESUME:
             await notification_tap()
+            await refresh_local_routine()
 
     async def switch_account_mode() -> None:
         nonlocal creating_account, feedback, notice
@@ -505,6 +546,7 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
         finally:
             busy = False
             apply_route(page.route)
+        await refresh_local_routine()
 
     async def back_or_sign_out() -> None:
         nonlocal busy, setting_up, creating_account, feedback, notice, retry_restore, summary, alert_status
@@ -554,3 +596,4 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
     await restore_sign_in()
     apply_route(page.route)
     await notification_tap()
+    await refresh_local_routine()

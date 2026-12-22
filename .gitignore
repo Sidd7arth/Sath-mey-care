@@ -26,6 +26,7 @@ client/assets/reminder-demo.txt
 recordings/
 .caresaar/
 .caresaar_data/
+supabase/.temp/
 .caresaar_private_audio/
 .caresaar_backend_state.db*
 *.db

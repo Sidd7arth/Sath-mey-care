@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 import httpx
 from google.auth.exceptions import GoogleAuthError
+from pydantic import BaseModel, Field, ValidationError
 
 from caresaar_api.config.settings import Settings
 from caresaar_api.schemas.contracts import TranscriptionStatus
@@ -36,6 +37,19 @@ class TranscriptionResult:
 
 class SpeechToTextProvider(Protocol):
     async def transcribe(self, data: TranscriptionInput) -> TranscriptionResult: ...
+
+
+class SpeechAlternative(BaseModel):
+    transcript: str = ""
+
+
+class SpeechSegment(BaseModel):
+    language_code: str | None = Field(default=None, alias="languageCode")
+    alternatives: list[SpeechAlternative] = Field(default_factory=list)
+
+
+class SpeechResponse(BaseModel):
+    results: list[SpeechSegment] = Field(default_factory=list)
 
 
 class GoogleSttAdapter:
@@ -156,7 +170,7 @@ class GoogleSttAdapter:
                 error_code="stt_access_denied",
                 error_message="Google Cloud did not authorize speech transcription.",
             )
-        if response.status_code >= 400:
+        if not response.is_success:
             return TranscriptionResult(
                 status=TranscriptionStatus.FAILED,
                 transcript_text=None,
@@ -166,16 +180,24 @@ class GoogleSttAdapter:
                 error_message="Speech-to-Text rejected the audio request.",
             )
 
-        payload = response.json()
-        results = payload.get("results", [])
+        try:
+            payload = SpeechResponse.model_validate_json(response.content)
+        except ValidationError:
+            return TranscriptionResult(
+                status=TranscriptionStatus.FAILED,
+                transcript_text=None,
+                detected_language=None,
+                provider_name="google_cloud_stt",
+                error_code="stt_invalid_response",
+                error_message="Speech-to-Text returned an invalid response. Please retry.",
+            )
         segments: list[str] = []
         detected_lang: str | None = primary_lang
-        for item in results:
-            if isinstance(item.get("languageCode"), str):
-                detected_lang = item["languageCode"]
-            alternatives = item.get("alternatives", [])
-            if alternatives and isinstance(alternatives[0].get("transcript"), str):
-                text = alternatives[0]["transcript"].strip()
+        for item in payload.results:
+            if item.language_code:
+                detected_lang = item.language_code
+            if item.alternatives:
+                text = item.alternatives[0].transcript.strip()
                 if text:
                     segments.append(text)
 

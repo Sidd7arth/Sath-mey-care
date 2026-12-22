@@ -14,7 +14,7 @@ Open **[http://localhost:3000](http://localhost:3000)**. The first build downloa
 
 On **Your care routine**, switch between English and हिन्दी. Select **Everyone agrees to be recorded**, start a short consultation, stop it, and play it back. You can also type notes, choose **Review transcript**, and edit them. The browser keeps both the clip and text in this tab until you discard them, refresh, or leave. Microphone access requires localhost or HTTPS and browser permission. Switching away during recording discards the unfinished clip.
 
-The Android app handles Google transcription, medicine extraction and approval, phone alarms, and caregiver alerts. These use the backend settings in [.env.example](.env.example) as applicable. The browser displays the speech configuration status and never uploads its drafts. The same port serves the FastAPI backend at [/health](http://localhost:3000/health). Run `docker compose down` to stop. Backend state lives in the Docker volume `care-data`.
+The Android app handles Google transcription, medicine extraction and approval, phone alarms, and caregiver alerts. These use the backend settings in [.env.example](.env.example) as applicable. The browser displays the speech configuration status and keeps drafts in memory. The same loopback port serves the FastAPI backend at [/health](http://localhost:3000/health). Run `docker compose down` to stop. Backend state lives in the Docker volume `care-data`. For phone access, deploy behind an HTTPS reverse proxy with persistent storage and use a single Uvicorn worker for the SQLite-backed service.
 
 The [project history](https://github.com/Sidd7arth/Sath-mey-care/commits/main/) includes the consultation recorder, transcript history, medicine review, reminder scheduling, and caregiver escalation. To inspect the product changes since the initial MVP, run `git diff --stat b4b8509 HEAD -- backend/caresaar_api client/caresaar client/android-alarm`.
 
@@ -50,6 +50,8 @@ Run tests, linting, and type checks:
 .\.venv\Scripts\mypy.exe backend/caresaar_api client/caresaar
 ```
 
+If Windows denies access to pytest's system temp directory, append `--basetemp .venv/pytest-run` to the test command. Choose a disposable directory because pytest clears it at startup.
+
 Run the FastAPI backend (stores runtime SQLite/private audio under `.caresaar_data/`):
 
 ```powershell
@@ -65,6 +67,8 @@ Run the desktop client shell:
 ## Android foundation
 
 The Android home screen opens in English or Hindi. Use **Sign in** to open the account screen, then choose **Create account** if you need a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Android secure storage holds the refresh token, which the app exchanges and rotates when it opens. **Sign out** clears the saved sign-in on the device.
+
+Use **Caregiver settings** to register one primary WhatsApp contact. The contact must explicitly agree before you select the consent checkbox. Editing the phone number clears the checkbox so consent is captured for the new number. To withdraw consent, clear the checkbox and save online. The screen shows success after the backend confirms the save.
 
 For account access, configure the backend with `AUTH_MODE=supabase`, `SUPABASE_URL`, and `SUPABASE_PUBLISHABLE_KEY`, then expose it over HTTPS. Supply its public HTTPS origin in `client/assets/backend-url.txt` before building the APK. The file is gitignored and should contain only the origin, such as `https://care.example.com`. The app shows an unavailable state when the origin is absent. Enable email sign-up in Supabase Auth to allow first-time users to register.
 
@@ -93,7 +97,7 @@ After saving or reopening a transcript, tap **Review Medicines**. The Android sh
 
 After you tap **Include in schedule**, field warnings update as you type or select a value. The form flags duplicate times, times that do not match the selected daily frequency, and a last day earlier than the start date. Tap **Approve final schedule** when the details are correct.
 
-The approval screen supports fixed daily times and requires the user to review a start date and inclusive last day. It can fill the last day from an explicitly extracted duration once the user enters a start date. After approval and local save, the Android shell registers upcoming occurrences and prepares speech while online. From Home, open **Medicine Reminder** to check the next occurrence and Android permissions. Tapping a due notification opens the local card and plays cached speech when available, with an Android offline voice as the fallback. The initial scheduling window covers the next two calendar days. Opening the reminder screen refreshes that window. Use **Sync caregiver alerts** when online to upload pending reminder actions.
+The approval screen supports fixed daily times and requires the user to review a start date and inclusive last day. It can fill the last day from an explicitly extracted duration once the user enters a start date. After approval and local save, the Android shell registers upcoming occurrences and prepares speech while online. From Home, open **Medicine Reminder** to check the next occurrence and Android permissions. Tapping a due notification opens the local card and plays cached speech when available, with an Android offline voice as the fallback. The scheduling window covers the next two calendar days and refreshes on app launch, resume, and reminder-screen use. The app tries to upload saved actions after a tap and when foregrounded. Use **Sync caregiver alerts** to check for overdue occurrences and refresh provider status.
 
 ### Android reminder checkpoint
 
@@ -136,11 +140,12 @@ On a phone, check sign-in and medicine review at a large Android font size and w
 
 ## Database migrations
 
-Supabase PostgreSQL migrations live in [supabase/migrations/0001_initial_schema.sql](supabase/migrations/0001_initial_schema.sql) and include Row Level Security (RLS) policies scoping records to the owning patient user or linked caregiver user. Apply this SQL file in your Supabase SQL Editor before enabling cloud sync. Profile setup currently saves to the backend's SQLite database and the phone.
+Apply every file in [supabase/migrations](supabase/migrations) in filename order before enabling cloud sync. Authenticated owners and linked caregivers have scoped read access. All writes go through FastAPI. Set `AUTH_MODE=supabase`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, and the backend-only `SUPABASE_SECRET_KEY` to enable the mirror. Pending approved schedules and reminder updates are queued in backend SQLite, replayed in foreign-key order, and retried after provider failures. The mirror excludes raw audio and full transcripts. SQLite remains the backend's operational store. Run [the RLS test](supabase/tests/rls.sql) against an empty local PostgreSQL test database after applying [the role fixtures](supabase/tests/bootstrap.sql) and both migrations. GitHub CI also runs this check.
 
 ## Known MVP boundaries & pending external verifications
 
-- **Medication data ([RESEARCH.md](RESEARCH.md)):** ABDM Drug Registry adapter returns `not_configured` until official sandbox credentials/OpenAPI spec are obtained (`MEDICINE_SEARCH_API_KEY`); `MEDICINE_SEARCH_PROVIDER=DEMO` provides explicitly labelled development fixtures only.
+- **Medication data ([RESEARCH.md](RESEARCH.md)):** ABDM needs an official sandbox contract and licensed data. `MEDICINE_SEARCH_PROVIDER=openfda` can return US label candidates and supplies no packaging images. `MEDICINE_SEARCH_PROVIDER=DEMO` provides explicitly labelled development fixtures.
 - **WhatsApp Cloud API:** `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_TEMPLATE_NAME`, and `WHATSAPP_WEBHOOK_VERIFY_TOKEN` remain unset in `.env` until Meta WhatsApp Business Cloud API is connected; delivery confirmation relies on Meta webhook callbacks (`/api/v1/webhooks/whatsapp`).
 - **Supabase Auth:** Live phone sign-in requires a configured Supabase project and an HTTPS backend. The older `SUPABASE_JWT_SECRET` setting supports legacy HS256 verification when the backend has no Supabase Auth endpoint configured.
 - **Mobile hardware/OS delivery:** Physical Android device verification (native microphone capture, `AlarmManager`, notification/exact-alarm permissions, Doze/reboot recovery) is not covered by desktop Python runs.
+- **Closed-app operation:** The phone can deliver already-registered alarms. Rolling registration, pending action uploads, and overdue escalation evaluation require an app session. Automatic WorkManager sync, native retry notifications, and a signed-in schedule editing screen remain open work.

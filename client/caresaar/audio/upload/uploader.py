@@ -6,6 +6,7 @@ import wave
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from uuid import uuid4
 
 from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import (
@@ -95,11 +96,15 @@ class ConsultationUploadCoordinator:
         self.status: UploadStatus = UploadStatus.IDLE
         self.consultation_id: str | None = None
         self.last_error: str | None = None
+        self._request_id = uuid4()
+        self._uploaded: AudioUploadResult | None = None
 
     def reset(self) -> None:
         self.status = UploadStatus.IDLE
         self.consultation_id = None
         self.last_error = None
+        self._request_id = uuid4()
+        self._uploaded = None
 
     def upload_and_transcribe(
         self,
@@ -115,17 +120,19 @@ class ConsultationUploadCoordinator:
                 created = self._api.create_consultation(
                     patient_id=patient_id,
                     language_hint=language_hint,
+                    request_id=self._request_id,
                 )
                 self.consultation_id = created.id
 
-            upload_res = self._api.upload_consultation_audio(
-                consultation_id=self.consultation_id,
-                audio_path=validated.path,
-                mime_type=validated.mime_type,
-            )
+            if self._uploaded is None:
+                self._uploaded = self._api.upload_consultation_audio(
+                    consultation_id=self.consultation_id,
+                    audio_path=validated.path,
+                    mime_type=validated.mime_type,
+                )
             self.status = UploadStatus.UPLOADED
             transcript = self._api.transcribe_consultation(self.consultation_id)
-            return upload_res, transcript
+            return self._uploaded, transcript
         except ClientError as exc:
             if self.status != UploadStatus.UPLOADED:
                 self.status = UploadStatus.FAILED

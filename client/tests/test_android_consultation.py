@@ -120,7 +120,10 @@ def test_manual_transcript_after_stt_failure_uses_same_consultation(tmp_path: Pa
         transcript = next(item for item in view.control.controls if isinstance(item, ft.TextField))
         transcript.value = "Synthetic visit notes"
         await _tap(view, "Save Transcript")
-        api.create_consultation.assert_called_once_with(patient_id="patient", language_hint="en-IN")
+        api.create_consultation.assert_called_once()
+        creation = api.create_consultation.call_args.kwargs
+        assert creation["patient_id"] == "patient" and creation["language_hint"] == "en-IN"
+        assert creation["request_id"].version == 4
         api.update_transcript.assert_called_once_with("consultation", "Synthetic visit notes")
         reviewed.assert_not_awaited()
         await _tap(view, "Review Medicines")
@@ -137,6 +140,7 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
     consultation_id = "240cda52-947c-494e-ad80-ddb7e4873a86"
     timestamp = "2026-11-30T09:00:00Z"
     persisted: dict[str, str] = {}
+    caregiver_changes: list[dict[str, object]] = []
     online = True
 
     async def store(key: str, value: str) -> None:
@@ -171,6 +175,12 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
                 "preferred_language": "en", "timezone": "Asia/Kolkata", "created_at": timestamp,
             })
         assert request.headers["authorization"] == "Bearer new-access"
+        if path == f"/api/v1/patients/{patient_id}/caregiver":
+            return httpx.Response(404)
+        if path == "/api/v1/caregivers":
+            payload = json.loads(request.content)
+            caregiver_changes.append(payload)
+            return httpx.Response(201, json={**payload, "id": "synthetic-caregiver", "created_at": timestamp})
         if path == f"/api/v1/patients/{patient_id}/transcripts":
             return httpx.Response(200, json={
                 "items": [{"consultation_id": consultation_id, "recorded_at": timestamp}],
@@ -243,6 +253,26 @@ def test_android_restores_rotated_login_and_reopens_saved_transcripts(
         online = True
         await tap(reopened, "Restore sign-in")
         assert [json.loads(value)["refresh_token"] for value in persisted.values()] == ["new-refresh"]
+        await tap(reopened, "Caregiver settings")
+        name, phone = [item for item in visible_controls(reopened) if isinstance(item, ft.TextField)]
+        [opt_in] = [item for item in visible_controls(reopened) if isinstance(item, ft.Checkbox)]
+        name.value, phone.value = "Synthetic caregiver", "+910000000001"
+        assert not opt_in.value
+        await tap(reopened, "Save caregiver")
+        assert caregiver_changes[-1]["whatsapp_opt_in_at"] is None
+        opt_in.value = True
+        assert opt_in.on_change is not None
+        await opt_in.on_change()
+        await tap(reopened, "Save caregiver")
+        assert caregiver_changes[-1]["whatsapp_opt_in_at"] is not None
+        phone.value = "+910000000002"
+        assert phone.on_change is not None
+        await phone.on_change()
+        assert not opt_in.value
+        await tap(reopened, "Save caregiver")
+        assert caregiver_changes[-1]["phone_e164"] == "+910000000002"
+        assert caregiver_changes[-1]["whatsapp_opt_in_at"] is None
+        await tap(reopened, "Back")
         await tap(reopened, "Saved transcripts")
         await tap(reopened, "30/11/2026, 14:30:00")
         [text] = [item for item in visible_controls(reopened) if isinstance(item, ft.TextField)]

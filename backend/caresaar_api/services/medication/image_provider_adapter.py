@@ -288,6 +288,6 @@ def build_medication_provider(settings: Settings) -> MedicationSearchProvider:
         return AbdmDrugRegistryStubAdapter()
     if provider == "openfda":
         return OpenFdaMedicationAdapter(api_key=settings.medicine_search_api_key)
-    if provider == "demo":
+    if provider == "demo" and settings.app_env == "development":
         return DemoMedicationCatalogAdapter()
     return AbdmDrugRegistryStubAdapter()

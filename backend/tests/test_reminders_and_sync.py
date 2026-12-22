@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -53,31 +57,46 @@ class _OneMedLlm:
 
 
 def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> None:
-    supabase_calls: list[str] = []
+    supabase_rows: dict[str, dict[str, dict]] = {}
+    should_fail = True
 
     def sb_handler(req: httpx.Request) -> httpx.Response:
-        supabase_calls.append(str(req.url))
+        table = req.url.path.rsplit("/", 1)[-1]
+        assert req.headers["apikey"] == "sb_secret_synthetic"
+        assert "authorization" not in req.headers
+        if table == "medication_schedules" and should_fail:
+            return httpx.Response(503)
+        for row in json.loads(req.content):
+            for column, parent in (
+                ("patient_id", "patients"), ("consultation_id", "consultations"),
+                ("prescription_id", "prescriptions"), ("medication_id", "medications"),
+                ("schedule_id", "medication_schedules"), ("reminder_event_id", "reminder_events"),
+            ):
+                if column in row:
+                    assert row[column] in supabase_rows[parent]
+            supabase_rows.setdefault(table, {})[row["id"]] = row
         return httpx.Response(201)
 
     settings = Settings(
         app_env="development",
         auth_mode="dev_local",
         supabase_url="https://example.supabase.co",
-        supabase_service_role_key="sb-secret-test",
+        supabase_service_role_key="sb_secret_synthetic",
     )
     sb_adapter = SupabaseCloudSyncAdapter(
         settings=settings,
         transport=httpx.MockTransport(sb_handler),
     )
+    repo = BackendStateRepository(tmp_path / "sync.db", reminder_clock=lambda: datetime(2026, 12, 2, tzinfo=UTC))
     app = create_app(
         settings=settings,
-        repo=BackendStateRepository(tmp_path / "sync.db", reminder_clock=lambda: datetime(2026, 12, 2, tzinfo=UTC)),
+        repo=repo,
         audio_storage=PrivateAudioStorage(tmp_path / "audio"),
         llm_provider=_OneMedLlm(),
         supabase_sync=sb_adapter,
     )
     client = TestClient(app)
-    headers = {"Authorization": "Bearer dev:owner-1"}
+    headers = {"Authorization": "Bearer dev:a1210000-0000-4000-8000-000000000001"}
     other_headers = {"Authorization": "Bearer dev:other-2"}
 
     pid = client.post("/api/v1/patients", headers=headers, json={"display_name": "Ramesh"}).json()["id"]
@@ -111,6 +130,19 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
         },
     ).json()
     sched_id = conf["schedules"][0]["id"]
+    with sqlite3.connect(tmp_path / "sync.db") as connection:
+        assert connection.execute("SELECT entity_id FROM cloud_sync_queue").fetchone()[0] == sched_id
+    asyncio.run(sb_adapter.drain(repo))
+    assert "medication_schedules" not in supabase_rows
+    assert "transcript_text" not in supabase_rows["consultations"][cid]
+    should_fail = False
+    # Release the retry delay with an isolated database clock value and reopen after a restart.
+    with sqlite3.connect(tmp_path / "sync.db") as connection:
+        connection.execute("UPDATE cloud_sync_queue SET retry_at = ''")
+    with closing(BackendStateRepository(tmp_path / "sync.db")) as restarted:
+        asyncio.run(sb_adapter.drain(restarted))
+        assert not restarted.pending_cloud_sync()
+    assert supabase_rows["medication_schedules"][sched_id]["local_times"] == ["08:00"]
 
     # Forbidden user cannot read schedule
     assert client.get(f"/api/v1/patients/{pid}/schedule", headers=other_headers).status_code == 403
@@ -138,7 +170,7 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
     sync_1 = client.post("/api/v1/reminder-events", headers=headers, json=ack_payload)
     assert sync_1.status_code == 200
     assert sync_1.json()["events"][0]["status"] == "ACKNOWLEDGED"
-    assert len(supabase_calls) == 1
+    assert "reminder_events" not in supabase_rows
 
     # Stale PENDING sync must NOT overwrite ACKNOWLEDGED
     stale_payload = {
@@ -181,6 +213,9 @@ def test_schedule_retrieval_and_conflict_safe_reminder_sync(tmp_path: Path) -> N
     assert unconf_res.status_code == 200
     assert unconf_res.json()["events"][0]["escalation_status"] == "FAILED"
     assert client.get(f"/api/v1/patients/{pid}/notifications", headers=headers).json()[0]["error_code"] == "no_primary_caregiver"
+    asyncio.run(sb_adapter.drain(repo))
+    assert supabase_rows["reminder_events"][evt_id]["status"] == "ACKNOWLEDGED"
+    assert supabase_rows["reminder_events"][unconf_id]["escalation_status"] == "FAILED"
 
 
 @pytest.mark.anyio

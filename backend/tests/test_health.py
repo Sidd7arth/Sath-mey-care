@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
 
 from caresaar_api.app import create_app
-from caresaar_api.config.settings import Settings
+from caresaar_api.config.settings import Settings, load_settings
 
 
 def test_health_endpoint_returns_ok_without_leaking_secrets() -> None:
@@ -57,3 +58,23 @@ def test_unhandled_error_returns_safe_error_payload() -> None:
     assert body["code"] == "internal_error"
     assert body["diagnostic_id"]
     assert "secret123" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("environment", "mode", "message"),
+    [
+        ("prodution", "supabase", "APP_ENV must be"),
+        ("development", "local", "AUTH_MODE must be"),
+        ("staging", "dev_local", "requires APP_ENV=development"),
+    ],
+)
+def test_settings_fail_closed_on_unsafe_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    environment: str,
+    mode: str,
+    message: str,
+) -> None:
+    monkeypatch.setenv("APP_ENV", environment)
+    monkeypatch.setenv("AUTH_MODE", mode)
+    with pytest.raises(ValueError, match=message):
+        load_settings()

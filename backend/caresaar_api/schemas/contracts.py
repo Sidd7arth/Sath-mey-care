@@ -114,7 +114,8 @@ class CaregiverCreate(StrictModel):
 class ConsultationCreate(StrictModel):
     patient_id: UUID
     language_hint: Literal["hi-IN", "en-IN", "hi", "en"] = "hi-IN"
-    recorded_at: datetime | None = None
+    recorded_at: AwareDatetime | None = None
+    request_id: UUID | None = None
 
 
 class TranscriptUpdate(StrictModel):

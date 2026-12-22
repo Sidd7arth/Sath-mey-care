@@ -145,6 +145,14 @@ def test_extraction_requires_confirmation_before_active_schedule_and_creates_aud
     # Unconfirmed extraction must NOT create active schedules
     assert repo.list_active_schedules_for_patient(patient_id, "owner-1") == []
 
+    transcript_route = f"/api/v1/consultations/{consult_id}/transcript"
+    client.patch(transcript_route, headers=headers, json={"transcript_text": transcript + " Updated."}).raise_for_status()
+    assert client.get(f"/api/v1/consultations/{consult_id}/extraction", headers=headers).status_code == 404
+    replaced = client.post(f"/api/v1/consultations/{consult_id}/extract", headers=headers)
+    replaced.raise_for_status()
+    assert replaced.json()["prescription_id"] != ext_body["prescription_id"]
+    ext_body = replaced.json()
+
     rx_id = ext_body["prescription_id"]
     med_id = ext_body["medications"][0]["id"]
     confirm_url = f"/api/v1/prescriptions/{rx_id}/confirm"

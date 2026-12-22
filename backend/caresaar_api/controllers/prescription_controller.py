@@ -150,6 +150,7 @@ class PrescriptionController:
         saved = self._repo.save_extraction_candidates(
             consultation_id=consultation_id,
             actor_user_id=actor.user_id,
+            source_transcript=consult.transcript_text,
             provider_name=outcome.provider_name,
             model_name=outcome.model_name,
             payload=outcome.payload,

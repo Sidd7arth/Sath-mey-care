@@ -4,13 +4,54 @@ from __future__ import annotations
 
 import io
 import wave
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 MAX_SYNC_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB Google Cloud STT synchronous limit
 MAX_SYNC_DURATION_SECONDS = 60.0
+MAX_MULTIPART_BYTES = MAX_SYNC_AUDIO_BYTES + 64 * 1024
+
+
+class UploadTooLarge(MultiPartException):
+    """Stop parsing and close any multipart temporary files."""
+
+
+async def _bounded_upload_body(request: Request) -> AsyncGenerator[bytes, None]:
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_MULTIPART_BYTES:
+            raise UploadTooLarge("Audio request exceeds the upload limit.")
+        yield chunk
+
+
+async def read_audio_form(request: Request) -> tuple[str | None, str | None, bytes]:
+    """Read one multipart file with a limit on the full request, including framing."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "multipart/form-data":
+        raise HTTPException(415, "Upload audio as a multipart form with a file field.")
+    try:
+        parser = MultiPartParser(
+            request.headers, _bounded_upload_body(request), max_files=1, max_fields=0
+        )
+        form = await parser.parse()
+    except UploadTooLarge as exc:
+        raise HTTPException(413, exc.message) from exc
+    except MultiPartException as exc:
+        raise HTTPException(400, "Invalid multipart audio upload.") from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(422, "The multipart file field is required.")
+        return file.filename, file.content_type, await file.read(MAX_SYNC_AUDIO_BYTES + 1)
+    finally:
+        await form.close()
+
 
 ALLOWED_AUDIO_CONTENT_TYPES: dict[str, str] = {
     "audio/wav": "LINEAR16",
@@ -65,8 +106,11 @@ def validate_uploaded_audio(
     normalized_mime = (content_type or "").split(";")[0].strip().lower()
     ext = Path(filename or "").suffix.lower()
 
-    encoding = ALLOWED_AUDIO_CONTENT_TYPES.get(normalized_mime) or ALLOWED_EXTENSIONS.get(ext)
-    if encoding is None:
+    encoding = ALLOWED_AUDIO_CONTENT_TYPES.get(normalized_mime)
+    extension_encoding = ALLOWED_EXTENSIONS.get(ext)
+    if normalized_mime in ("", "application/octet-stream"):
+        encoding = extension_encoding
+    if encoding is None or (ext and extension_encoding != encoding):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="Unsupported audio format. Accepted formats: WAV, FLAC, MP3, OGG, WEBM.",
@@ -82,7 +126,11 @@ def validate_uploaded_audio(
                 sample_width = wf.getsampwidth()
                 sample_rate_hz = wf.getframerate()
                 frames = wf.getnframes()
-        except wave.Error as exc:
+                if frames * channels * sample_width > len(payload):
+                    raise wave.Error("Truncated audio")
+                if len(wf.readframes(frames)) != frames * channels * sample_width:
+                    raise wave.Error("Truncated audio")
+        except (wave.Error, EOFError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Malformed WAV audio header.",
