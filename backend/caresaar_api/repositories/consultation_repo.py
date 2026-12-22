@@ -293,6 +293,47 @@ CREATE TABLE IF NOT EXISTS notification_attempts (
     error_code TEXT,
     idempotency_key TEXT NOT NULL UNIQUE
 );
+
+CREATE TABLE IF NOT EXISTS cloud_sync_queue (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    retry_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS enqueue_cloud_schedule_insert AFTER INSERT ON medication_schedules
+BEGIN
+    INSERT INTO cloud_sync_queue (entity_type, entity_id) VALUES ('schedule', NEW.id)
+    ON CONFLICT (entity_type, entity_id) DO UPDATE SET revision = revision + 1, retry_at = '';
+END;
+CREATE TRIGGER IF NOT EXISTS enqueue_cloud_schedule_update AFTER UPDATE ON medication_schedules
+BEGIN
+    INSERT INTO cloud_sync_queue (entity_type, entity_id) VALUES ('schedule', NEW.id)
+    ON CONFLICT (entity_type, entity_id) DO UPDATE SET revision = revision + 1, retry_at = '';
+END;
+CREATE TRIGGER IF NOT EXISTS enqueue_cloud_reminder_insert AFTER INSERT ON reminder_events
+BEGIN
+    INSERT INTO cloud_sync_queue (entity_type, entity_id) VALUES ('reminder', NEW.id)
+    ON CONFLICT (entity_type, entity_id) DO UPDATE SET revision = revision + 1, retry_at = '';
+END;
+CREATE TRIGGER IF NOT EXISTS enqueue_cloud_reminder_update AFTER UPDATE ON reminder_events
+BEGIN
+    INSERT INTO cloud_sync_queue (entity_type, entity_id) VALUES ('reminder', NEW.id)
+    ON CONFLICT (entity_type, entity_id) DO UPDATE SET revision = revision + 1, retry_at = '';
+END;
+CREATE TRIGGER IF NOT EXISTS enqueue_cloud_attempt_insert AFTER INSERT ON notification_attempts
+WHEN NEW.mocked = 0
+BEGIN
+    INSERT INTO cloud_sync_queue (entity_type, entity_id) VALUES ('reminder', NEW.reminder_event_id)
+    ON CONFLICT (entity_type, entity_id) DO UPDATE SET revision = revision + 1, retry_at = '';
+END;
+CREATE TRIGGER IF NOT EXISTS enqueue_cloud_attempt_update AFTER UPDATE ON notification_attempts
+WHEN NEW.mocked = 0
+BEGIN
+    INSERT INTO cloud_sync_queue (entity_type, entity_id) VALUES ('reminder', NEW.reminder_event_id)
+    ON CONFLICT (entity_type, entity_id) DO UPDATE SET revision = revision + 1, retry_at = '';
+END;
 """
 
 
@@ -337,9 +378,80 @@ class BackendStateRepository:
             if self._conn.execute("PRAGMA user_version").fetchone()[0] < 2:
                 self._conn.execute("ALTER TABLE notification_attempts ADD COLUMN mocked INTEGER NOT NULL DEFAULT 0")
                 self._conn.execute("PRAGMA user_version=2")
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] < 3:
+                self._conn.execute("INSERT OR IGNORE INTO cloud_sync_queue (entity_type, entity_id) SELECT 'schedule', id FROM medication_schedules")
+                self._conn.execute("INSERT OR IGNORE INTO cloud_sync_queue (entity_type, entity_id) SELECT 'reminder', id FROM reminder_events")
+                self._conn.execute("PRAGMA user_version=3")
 
     def close(self) -> None:
         self._conn.close()
+
+    def pending_cloud_sync(self, *, limit: int = 10) -> list[tuple[str, str, int]]:
+        rows = self._conn.execute(
+            """SELECT entity_type, entity_id, revision FROM cloud_sync_queue
+               WHERE retry_at <= ? ORDER BY rowid LIMIT ?""",
+            (datetime.now(UTC).isoformat(), limit),
+        )
+        return [(row["entity_type"], row["entity_id"], row["revision"]) for row in rows]
+
+    def finish_cloud_sync(self, entity_type: str, entity_id: str, revision: int, *, synced: bool) -> None:
+        with self._conn:
+            key = (entity_type, entity_id, revision)
+            if synced:
+                self._conn.execute(
+                    "DELETE FROM cloud_sync_queue WHERE entity_type = ? AND entity_id = ? AND revision = ?",
+                    key,
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE cloud_sync_queue SET retry_at = ? WHERE entity_type = ? AND entity_id = ? AND revision = ?",
+                    ((datetime.now(UTC) + timedelta(minutes=1)).isoformat(), *key),
+                )
+
+    def cloud_sync_rows(self, entity_type: str, entity_id: str) -> dict[str, list[dict[str, Any]]]:
+        """Project the approved routine in foreign-key order without raw recordings or transcripts."""
+        reminder = self._conn.execute(
+            "SELECT * FROM reminder_events WHERE id = ?", (entity_id,)
+        ).fetchone() if entity_type == "reminder" else None
+        if entity_type == "reminder" and reminder is None:
+            return {}
+
+        def rows(query: str, key: str) -> list[dict[str, Any]]:
+            return [dict(row) for row in self._conn.execute(query, (key,))]
+
+        schedule_id = reminder["schedule_id"] if reminder is not None else entity_id
+        schedules = rows("""SELECT id, patient_id, medication_id, prescription_id, frequency,
+            local_times_json, food_instruction, start_date, end_date, timezone, is_active,
+            confirmed_at, schedule_version, created_at FROM medication_schedules WHERE id = ?""", schedule_id)
+        if not schedules:
+            return {}
+        schedule = schedules[0]
+        patients = rows("SELECT * FROM patients WHERE id = ?", schedule["patient_id"])
+        try:
+            UUID(patients[0]["owner_user_id"])
+        except (ValueError, IndexError):
+            # Development identities and synthetic DEMO records never leave SQLite.
+            return {}
+        prescriptions = rows("""SELECT id, patient_id, consultation_id, status, confirmed_at, created_at
+            FROM prescriptions WHERE id = ?""", schedule.pop("prescription_id"))
+        consultations = rows("""SELECT id, patient_id, transcription_status, detected_language, recorded_at, created_at
+            FROM consultations WHERE id = ?""", prescriptions[0]["consultation_id"])
+        meds = rows("""SELECT id, patient_id, prescription_id, name, strength, formulation,
+            dose_instruction, source_quote, review_status, created_at FROM medications WHERE id = ?""", schedule["medication_id"])
+        schedule["is_active"] = bool(schedule["is_active"])
+        schedule["local_times"] = json.loads(schedule.pop("local_times_json"))
+        snapshot = {
+            "patients": patients, "consultations": consultations, "prescriptions": prescriptions,
+            "medications": meds, "medication_schedules": schedules,
+        }
+        if reminder is not None:
+            event = dict(reminder)
+            event.pop("updated_at")
+            snapshot["reminder_events"] = [event]
+            snapshot["notification_attempts"] = rows("""SELECT id, reminder_event_id, channel,
+                provider_message_id, request_status, delivery_status, attempted_at, error_code, idempotency_key
+                FROM notification_attempts WHERE reminder_event_id = ? AND mocked = 0""", entity_id)
+        return snapshot
 
     def create_patient(
         self,
@@ -418,29 +530,37 @@ class BackendStateRepository:
         actor_user_id: str,
         language_hint: str,
         recorded_at: datetime | None = None,
+        request_id: UUID | None = None,
     ) -> ConsultationRecord:
         self.assert_patient_access(patient_id, actor_user_id)
-        cid = str(uuid4())
+        cid = str(request_id or uuid4())
         now = datetime.now(UTC)
         with self._conn:
-            self._conn.execute(
+            inserted = self._conn.execute(
                 """
                 INSERT INTO consultations (
                     id, patient_id, language_hint, transcription_status,
                     recorded_at, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
                 """,
                 (
                     cid,
                     patient_id,
                     language_hint,
                     TranscriptionStatus.PENDING.value,
-                    _iso_or_none(recorded_at or now),
+                    (recorded_at or now).astimezone(UTC).isoformat(),
                     now.isoformat(),
                     now.isoformat(),
                 ),
             )
-        return self.get_consultation_for_actor(cid, actor_user_id)
+            row = self._conn.execute("SELECT * FROM consultations WHERE id = ?", (cid,)).fetchone()
+            if not inserted.rowcount and (
+                row["patient_id"] != patient_id or row["language_hint"] != language_hint
+                or (recorded_at is not None and _parse_dt_or_none(row["recorded_at"]) != recorded_at)
+            ):
+                raise HTTPException(409, "The consultation request ID is already in use.")
+        return self._row_to_consultation(row)
 
     def get_consultation_for_actor(
         self, consultation_id: str, actor_user_id: str

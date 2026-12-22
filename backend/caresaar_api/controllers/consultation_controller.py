@@ -112,6 +112,7 @@ class ConsultationController:
             actor_user_id=actor.user_id,
             language_hint=body.language_hint,
             recorded_at=body.recorded_at,
+            request_id=body.request_id,
         )
         logger.info("Created consultation", extra={"consultation_id": rec.id})
         return _to_consultation_response(rec)
@@ -219,11 +220,10 @@ class ConsultationController:
                 detail=result.error_message or "Speech-to-Text service is currently unavailable.",
             )
         if saved.transcription_status == TranscriptionStatus.FAILED:
-            code = (
-                status.HTTP_504_GATEWAY_TIMEOUT
-                if saved.error_code == "stt_timeout"
-                else status.HTTP_422_UNPROCESSABLE_CONTENT
-            )
+            code = {
+                "stt_timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+                "stt_invalid_response": status.HTTP_502_BAD_GATEWAY,
+            }.get(saved.error_code or "", status.HTTP_422_UNPROCESSABLE_CONTENT)
             raise HTTPException(
                 status_code=code,
                 detail=result.error_message or "Transcription failed.",

@@ -191,6 +191,21 @@ def test_authorization_blocks_other_user_access(tmp_path: Path) -> None:
     assert forbidden_consult.status_code == 403
 
 
+def test_consultation_creation_replays_the_same_patient_request(tmp_path: Path) -> None:
+    client, _ = _make_app(tmp_path)
+    owner = {"Authorization": "Bearer dev:request-owner"}
+    patient = client.post("/api/v1/patients", headers=owner, json={"display_name": "Synthetic"}).json()
+    payload = {"patient_id": patient["id"], "request_id": "a1210000-0000-4000-8000-000000000099"}
+    first = client.post("/api/v1/consultations", headers=owner, json=payload)
+    assert first.status_code == 201
+    replay = client.post("/api/v1/consultations", headers=owner, json=payload)
+    assert replay.status_code == 201
+    assert replay.json() == first.json()
+    assert first.json()["id"] == payload["request_id"]
+    changed = client.post("/api/v1/consultations", headers=owner, json={**payload, "language_hint": "en-IN"})
+    assert changed.status_code == 409
+
+
 def test_upgrade_preserves_the_original_of_an_edited_part_one_transcript(tmp_path: Path) -> None:
     client, _ = _make_app(tmp_path, token_override=None)
     owner = {"Authorization": "Bearer dev:migration-owner"}
@@ -340,3 +355,14 @@ def test_stt_error_states_are_never_fabricated(tmp_path: Path) -> None:
     )
     res_422 = empty_client.post(f"/api/v1/consultations/{c_e}/transcribe", headers=headers)
     assert res_422.status_code == 422
+
+
+def test_stt_handles_a_malformed_provider_response() -> None:
+    adapter = GoogleSttAdapter(
+        Settings(), httpx.MockTransport(lambda _: httpx.Response(200, json={"results": [None]})),
+        access_token_override="synthetic-test-token",
+    )
+    result = asyncio.run(adapter.transcribe(TranscriptionInput(_build_wav_bytes(), "LINEAR16", 16000)))
+    assert result.status == TranscriptionStatus.FAILED
+    assert result.transcript_text is None
+    assert result.error_code == "stt_invalid_response"

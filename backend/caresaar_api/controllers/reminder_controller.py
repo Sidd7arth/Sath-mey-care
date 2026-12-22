@@ -28,7 +28,6 @@ from caresaar_api.schemas.reminders import (
 )
 from caresaar_api.services.notifications.escalation_service import EscalationService
 from caresaar_api.services.speech.tts_service import TtsService
-from caresaar_api.services.storage.supabase_sync import SupabaseCloudSyncAdapter
 
 logger = logging.getLogger("caresaar_api.reminders")
 
@@ -56,14 +55,12 @@ class ReminderController:
     def __init__(
         self,
         repo: BackendStateRepository,
-        supabase_sync: SupabaseCloudSyncAdapter | None = None,
         tts_service: TtsService | None = None,
         escalation_service: EscalationService | None = None,
         reminder_demo: bool = False,
     ) -> None:
         self._reminder_demo = reminder_demo
         self._repo = repo
-        self._supabase = supabase_sync
         self._tts = tts_service
         self._escalation = escalation_service
 
@@ -103,28 +100,6 @@ class ReminderController:
         actor: AuthenticatedActor,
     ) -> ReminderEventSyncResponse:
         records = self._repo.sync_reminder_events(body.events, actor.user_id)
-        synthetic = self._reminder_demo and actor.auth_mode == "dev_local" and actor.user_id.startswith("reminder-demo-")
-        if not synthetic and self._supabase is not None and self._supabase.is_configured():
-            await self._supabase.upsert_rows(
-                "reminder_events",
-                [
-                    {
-                        "id": r.id,
-                        "patient_id": r.patient_id,
-                        "schedule_id": r.schedule_id,
-                        "scheduled_at_utc": r.scheduled_at_utc.isoformat(),
-                        "scheduled_local_time": r.scheduled_local_time,
-                        "status": r.status.value,
-                        "acknowledged_at": r.acknowledged_at.isoformat() if r.acknowledged_at else None,
-                        "snoozed_until": r.snoozed_until.isoformat() if r.snoozed_until else None,
-                        "unconfirmed_at": r.unconfirmed_at.isoformat() if r.unconfirmed_at else None,
-                        "escalation_status": r.escalation_status.value,
-                        "idempotency_key": r.idempotency_key,
-                    }
-                    for r in records
-                ],
-                on_conflict="idempotency_key",
-            )
         if self._escalation is not None:
             for r in records:
                 if r.status == ReminderStatus.UNCONFIRMED:
