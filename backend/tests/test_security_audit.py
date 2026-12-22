@@ -107,7 +107,8 @@ def test_retention_cleanup_deletes_expired_audio(tmp_path: Path) -> None:
     past = datetime.now(UTC) - timedelta(hours=2)
     repo.attach_audio(consult.id, "owner-1", key, "LINEAR16", 16000, 1.0, past)
 
-    purged = purge_expired_recordings(repo, storage)
-    assert purged == 1
+    with TestClient(create_app(Settings(), repo=repo, audio_storage=storage)) as client:
+        assert client.get("/health").status_code == 200
     assert not (tmp_path / "audio" / key).exists()
     assert repo.get_consultation_for_actor(consult.id, "owner-1").storage_key is None
+    assert purge_expired_recordings(repo, storage) == 0

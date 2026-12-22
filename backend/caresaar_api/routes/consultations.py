@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from caresaar_api.controllers.consultation_controller import ConsultationController
 from caresaar_api.middleware.auth import AuthenticatedActor, require_authenticated_actor
 from caresaar_api.middleware.rate_limit import SlidingWindowRateLimiter
+from caresaar_api.middleware.upload_validation import read_audio_form
 from caresaar_api.schemas.consultations import (
     AudioUploadResponse,
     ConsultationResponse,
@@ -70,19 +71,22 @@ async def create_consultation(
 @router.post(
     "/consultations/{consultation_id}/audio",
     response_model=AudioUploadResponse,
+    openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "required": ["file"], "properties": {"file": {"type": "string", "format": "binary"}},
+    }}}}},
 )
 async def upload_consultation_audio(
     consultation_id: UUID,
+    request: Request,
     actor: Annotated[AuthenticatedActor, Depends(require_authenticated_actor)],
     controller: Annotated[ConsultationController, Depends(get_consultation_controller)],
-    file: Annotated[UploadFile, File(...)],
 ) -> AudioUploadResponse:
     _upload_rate_limiter.check(f"audio:{actor.user_id}")
-    payload = await file.read()
+    filename, content_type, payload = await read_audio_form(request)
     return controller.upload_audio(
         consultation_id=str(consultation_id),
-        filename=file.filename,
-        content_type=file.content_type,
+        filename=filename,
+        content_type=content_type,
         payload=payload,
         actor=actor,
     )

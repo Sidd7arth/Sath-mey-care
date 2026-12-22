@@ -483,16 +483,17 @@ class BackendStateRepository:
         sample_rate_hz: int | None,
         duration_seconds: float | None,
         retention_delete_at: datetime,
+        expected_storage_key: str | None = None,
     ) -> ConsultationRecord:
         self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
-            self._conn.execute(
+            attached = self._conn.execute(
                 """
                 UPDATE consultations
                 SET storage_key = ?, audio_encoding = ?, audio_sample_rate_hz = ?,
                     audio_duration_seconds = ?, retention_delete_at = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND storage_key IS ? AND transcription_status <> 'SUCCEEDED'
                 """,
                 (
                     storage_key,
@@ -502,8 +503,11 @@ class BackendStateRepository:
                     retention_delete_at.isoformat(),
                     now.isoformat(),
                     consultation_id,
+                    expected_storage_key,
                 ),
             )
+            if attached.rowcount != 1:
+                raise HTTPException(409, "The consultation changed. Reopen it before uploading audio.")
         return self.get_consultation_for_actor(consultation_id, actor_user_id)
 
     def save_transcription_outcome(
@@ -515,17 +519,19 @@ class BackendStateRepository:
         detected_language: str | None,
         error_code: str | None,
         error_message: str | None,
+        expected_storage_key: str,
     ) -> ConsultationRecord:
         self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
-            self._conn.execute(
+            stored = self._conn.execute(
                 """
                 UPDATE consultations
                 SET transcription_status = ?, transcript_text = ?, detected_language = ?,
                     original_transcript_text = COALESCE(original_transcript_text, ?),
                     edited_by_user = 0, error_code = ?, error_message = ?, updated_at = ?
-                WHERE id = ? AND edited_by_user = 0
+                WHERE id = ? AND storage_key = ? AND edited_by_user = 0
+                    AND transcription_status <> 'SUCCEEDED'
                 """,
                 (
                     transcription_status.value,
@@ -536,9 +542,13 @@ class BackendStateRepository:
                     error_message,
                     now.isoformat(),
                     consultation_id,
+                    expected_storage_key,
                 ),
             )
-        return self.get_consultation_for_actor(consultation_id, actor_user_id)
+            saved = self.get_consultation_for_actor(consultation_id, actor_user_id)
+            if stored.rowcount == 0 and saved.transcription_status != TranscriptionStatus.SUCCEEDED:
+                raise HTTPException(409, "The recording changed. Reopen it before transcribing.")
+        return saved
 
     def update_corrected_transcript(
         self,
@@ -546,9 +556,15 @@ class BackendStateRepository:
         actor_user_id: str,
         transcript_text: str,
     ) -> ConsultationRecord:
-        self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            consultation = self.get_consultation_for_actor(consultation_id, actor_user_id)
+            if consultation.transcript_text != transcript_text:
+                self._conn.execute(
+                    "DELETE FROM prescriptions WHERE consultation_id = ? AND status IN ('DRAFT', 'NEEDS_REVIEW')",
+                    (consultation_id,),
+                )
             self._conn.execute(
                 """
                 UPDATE consultations
@@ -570,11 +586,11 @@ class BackendStateRepository:
         self,
         consultation_id: str,
         actor_user_id: str,
+        source_transcript: str,
         provider_name: str,
         model_name: str,
         payload: ExtractionPayload,
     ) -> PrescriptionExtractionRecord:
-        consult = self.get_consultation_for_actor(consultation_id, actor_user_id)
         now = datetime.now(UTC)
         rx_status = (
             PrescriptionStatus.NEEDS_REVIEW
@@ -583,6 +599,10 @@ class BackendStateRepository:
         )
 
         with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            consult = self.get_consultation_for_actor(consultation_id, actor_user_id)
+            if consult.transcript_text != source_transcript:
+                raise HTTPException(409, "The transcript changed. Extract from the saved version again.")
             finalized = self._conn.execute(
                 "SELECT 1 FROM prescriptions WHERE consultation_id = ? AND status = ?",
                 (consultation_id, PrescriptionStatus.CONFIRMED.value),
@@ -778,7 +798,7 @@ class BackendStateRepository:
                 ),
             )
             if claim.rowcount != 1:
-                raise HTTPException(status_code=409, detail="Prescription was already finalized.")
+                raise HTTPException(409, "This review changed. Reopen the prescription before continuing.")
 
             for item in body.medications:
                 med_id = str(item.medication_id) if item.medication_id else str(uuid4())
@@ -1631,12 +1651,12 @@ class BackendStateRepository:
         ).fetchall()
         return [(str(r["id"]), str(r["storage_key"])) for r in rows]
 
-    def clear_consultation_audio_key(self, consultation_id: str) -> None:
+    def clear_consultation_audio_key(self, consultation_id: str, storage_key: str) -> bool:
         with self._conn:
-            self._conn.execute(
-                "UPDATE consultations SET storage_key = NULL, updated_at = ? WHERE id = ?",
-                (datetime.now(UTC).isoformat(), consultation_id),
-            )
+            return self._conn.execute(
+                "UPDATE consultations SET storage_key = NULL WHERE id = ? AND storage_key = ?",
+                (consultation_id, storage_key),
+            ).rowcount == 1
 
     @staticmethod
     def _row_to_notification_attempt(row: sqlite3.Row) -> NotificationAttemptRecord:

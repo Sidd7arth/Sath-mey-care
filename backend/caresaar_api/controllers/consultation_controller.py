@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import HTTPException, status
@@ -124,21 +125,27 @@ class ConsultationController:
         actor: AuthenticatedActor,
     ) -> AudioUploadResponse:
         existing = self._repo.get_consultation_for_actor(consultation_id, actor.user_id)
+        if existing.transcription_status == TranscriptionStatus.SUCCEEDED:
+            raise HTTPException(409, "This consultation already has a transcript.")
         meta = validate_uploaded_audio(filename, content_type, payload)
         ext = Path(meta.filename).suffix or ".wav"
         new_key, retention_at = self._storage.save_audio(consultation_id, ext, payload)
-        if existing.storage_key and existing.storage_key != new_key:
+        try:
+            updated = self._repo.attach_audio(
+                consultation_id=consultation_id,
+                actor_user_id=actor.user_id,
+                storage_key=new_key,
+                encoding=meta.encoding,
+                sample_rate_hz=meta.sample_rate_hz,
+                duration_seconds=meta.duration_seconds,
+                retention_delete_at=retention_at,
+                expected_storage_key=existing.storage_key,
+            )
+        except Exception:
+            self._storage.delete_audio(new_key)
+            raise
+        if existing.storage_key:
             self._storage.delete_audio(existing.storage_key)
-
-        updated = self._repo.attach_audio(
-            consultation_id=consultation_id,
-            actor_user_id=actor.user_id,
-            storage_key=new_key,
-            encoding=meta.encoding,
-            sample_rate_hz=meta.sample_rate_hz,
-            duration_seconds=meta.duration_seconds,
-            retention_delete_at=retention_at,
-        )
         logger.info(
             "Stored consultation audio",
             extra={"consultation_id": updated.id, "size_bytes": meta.size_bytes},
@@ -163,12 +170,19 @@ class ConsultationController:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The transcript already contains user edits.",
             )
+        if rec.transcription_status == TranscriptionStatus.SUCCEEDED:
+            return _to_transcript_response(rec)
         if not rec.storage_key or not rec.audio_encoding:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Upload consultation audio before requesting transcription.",
             )
-        audio_bytes = self._storage.read_audio(rec.storage_key)
+        if rec.retention_delete_at and rec.retention_delete_at <= datetime.now(UTC):
+            raise HTTPException(410, "The recording expired. Upload a new recording to transcribe it.")
+        try:
+            audio_bytes = self._storage.read_audio(rec.storage_key)
+        except FileNotFoundError:
+            raise HTTPException(409, "The recording is no longer available.") from None
         hint = rec.language_hint
         primary = "hi-IN" if hint.startswith("hi") else "en-IN"
         codes = (primary,) + tuple(
@@ -189,6 +203,7 @@ class ConsultationController:
             detected_language=result.detected_language,
             error_code=result.error_code,
             error_message=result.error_message,
+            expected_storage_key=rec.storage_key,
         )
         logger.info(
             "Completed STT attempt",
@@ -198,15 +213,15 @@ class ConsultationController:
                 "error_code": saved.error_code,
             },
         )
-        if result.status == TranscriptionStatus.UNAVAILABLE:
+        if saved.transcription_status == TranscriptionStatus.UNAVAILABLE:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=result.error_message or "Speech-to-Text service is currently unavailable.",
             )
-        if result.status == TranscriptionStatus.FAILED:
+        if saved.transcription_status == TranscriptionStatus.FAILED:
             code = (
                 status.HTTP_504_GATEWAY_TIMEOUT
-                if result.error_code == "stt_timeout"
+                if saved.error_code == "stt_timeout"
                 else status.HTTP_422_UNPROCESSABLE_CONTENT
             )
             raise HTTPException(

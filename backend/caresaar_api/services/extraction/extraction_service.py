@@ -43,7 +43,7 @@ class ExtractionService:
         )
         try:
             validated = validate_extraction_output(raw.raw_payload, cleaned)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise LlmProviderError("llm_schema_invalid", str(exc)) from exc
 
         return ExtractionOutcome(

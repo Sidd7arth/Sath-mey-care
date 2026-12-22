@@ -33,7 +33,8 @@ class PrivateAudioStorage:
 
     def delete_audio(self, storage_key: str) -> bool:
         target = (self.root_dir / Path(storage_key).name).resolve()
-        if target.exists():
+        try:
             target.unlink()
-            return True
-        return False
+        except FileNotFoundError:
+            return False
+        return True

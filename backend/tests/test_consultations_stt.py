@@ -147,6 +147,10 @@ def test_consultation_upload_stt_and_edit_happy_path(tmp_path: Path) -> None:
     assert stt_resp.json()["detected_language"] == "hi-IN"
     assert captured_stt_payload["config"]["languageCode"] == "hi-IN"  # type: ignore[index]
     assert "en-IN" in captured_stt_payload["config"]["alternativeLanguageCodes"]  # type: ignore[index]
+    captured_stt_payload.clear()
+    replay = client.post(f"/api/v1/consultations/{consult_id}/transcribe", headers=headers)
+    assert replay.json() == stt_resp.json()
+    assert not captured_stt_payload
 
     patch_resp = client.patch(
         f"/api/v1/consultations/{consult_id}/transcript",
@@ -279,6 +283,18 @@ def test_upload_validation_rejects_bad_audio(tmp_path: Path) -> None:
         files={"file": ("long.wav", long_wav, "audio/wav")},
     )
     assert too_long.status_code == 422
+
+    truncated = client.post(
+        f"/api/v1/consultations/{consult_id}/audio", headers=headers,
+        files={"file": ("truncated.wav", _build_wav_bytes(0.4)[:-2], "audio/wav")},
+    )
+    assert truncated.status_code == 400
+
+    too_large = client.post(
+        f"/api/v1/consultations/{consult_id}/audio", headers=headers,
+        files={"file": ("large.wav", b"\0" * (11 * 1024 * 1024), "audio/wav")},
+    )
+    assert too_large.status_code == 413
 
 
 def test_stt_error_states_are_never_fabricated(tmp_path: Path) -> None:
