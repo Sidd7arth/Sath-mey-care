@@ -69,7 +69,10 @@ def test_unhandled_error_returns_safe_error_payload() -> None:
     ],
 )
 def test_settings_fail_closed_on_unsafe_modes(
-    monkeypatch: pytest.MonkeyPatch, environment: str, mode: str, message: str,
+    monkeypatch: pytest.MonkeyPatch,
+    environment: str,
+    mode: str,
+    message: str,
 ) -> None:
     monkeypatch.setenv("APP_ENV", environment)
     monkeypatch.setenv("AUTH_MODE", mode)

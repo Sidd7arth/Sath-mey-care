@@ -36,7 +36,9 @@ async def read_audio_form(request: Request) -> tuple[str | None, str | None, byt
     if content_type != "multipart/form-data":
         raise HTTPException(415, "Upload audio as a multipart form with a file field.")
     try:
-        parser = MultiPartParser(request.headers, _bounded_upload_body(request), max_files=1, max_fields=0)
+        parser = MultiPartParser(
+            request.headers, _bounded_upload_body(request), max_files=1, max_fields=0
+        )
         form = await parser.parse()
     except UploadTooLarge as exc:
         raise HTTPException(413, exc.message) from exc
@@ -49,6 +51,7 @@ async def read_audio_form(request: Request) -> tuple[str | None, str | None, byt
         return file.filename, file.content_type, await file.read(MAX_SYNC_AUDIO_BYTES + 1)
     finally:
         await form.close()
+
 
 ALLOWED_AUDIO_CONTENT_TYPES: dict[str, str] = {
     "audio/wav": "LINEAR16",

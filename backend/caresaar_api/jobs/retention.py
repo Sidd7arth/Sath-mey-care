@@ -31,6 +31,13 @@ def purge_expired_recordings(
             continue
         if repo.clear_consultation_audio_key(consultation_id, storage_key):
             deleted += 1
+    # A crash between writing a recording and committing its reference can leave an orphan.
+    for storage_key in storage.expired_file_keys(cutoff):
+        if not repo.has_audio_reference(storage_key):
+            try:
+                deleted += int(storage.delete_audio(storage_key))
+            except OSError:
+                logger.warning("Could not remove an unreferenced recording")
     return deleted
 
 
@@ -39,6 +46,6 @@ async def run_audio_retention(repo: BackendStateRepository, storage: PrivateAudi
     while True:
         try:
             purge_expired_recordings(repo, storage)
-        except sqlite3.Error:
-            logger.warning("Could not query recording retention state")
+        except (OSError, sqlite3.Error):
+            logger.warning("Could not complete the recording retention sweep")
         await asyncio.sleep(RETENTION_SWEEP_SECONDS)

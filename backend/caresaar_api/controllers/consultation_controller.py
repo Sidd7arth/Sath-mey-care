@@ -179,7 +179,9 @@ class ConsultationController:
                 detail="Upload consultation audio before requesting transcription.",
             )
         if rec.retention_delete_at and rec.retention_delete_at <= datetime.now(UTC):
-            raise HTTPException(410, "The recording expired. Upload a new recording to transcribe it.")
+            raise HTTPException(
+                410, "The recording expired. Upload a new recording to transcribe it."
+            )
         try:
             audio_bytes = self._storage.read_audio(rec.storage_key)
         except FileNotFoundError:

@@ -1771,6 +1771,11 @@ class BackendStateRepository:
         ).fetchall()
         return [(str(r["id"]), str(r["storage_key"])) for r in rows]
 
+    def has_audio_reference(self, storage_key: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM consultations WHERE storage_key = ? LIMIT 1", (storage_key,)
+        ).fetchone() is not None
+
     def clear_consultation_audio_key(self, consultation_id: str, storage_key: str) -> bool:
         with self._conn:
             return self._conn.execute(
