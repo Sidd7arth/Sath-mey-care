@@ -5,11 +5,37 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from caresaar.core.error.errors import ClientError
-from caresaar.core.network.api_client import CaresaarApiClient, RemoteNotificationAttempt
+from caresaar.core.error.errors import ClientError, ErrorKind
+from caresaar.core.network.api_client import (
+    CaresaarApiClient,
+    RemoteCaregiver,
+    RemoteNotificationAttempt,
+)
 from caresaar.core.time.clock import utc_now
 from caresaar.data.local.database import LocalDatabase
-from caresaar.domain.model.models import CaregiverContact
+from caresaar.domain.model.models import E164_RE, CaregiverContact
+
+
+def save_online_caregiver(
+    api: CaresaarApiClient,
+    patient_id: str,
+    display_name: str,
+    phone: str,
+    opted_in: bool,
+    existing: RemoteCaregiver | None,
+) -> RemoteCaregiver:
+    """Save consent on the backend before presenting it as active."""
+    name, number = display_name.strip(), phone.strip()
+    if not 1 <= len(name) <= 120 or not E164_RE.fullmatch(number):
+        raise ClientError(ErrorKind.VALIDATION, "Enter a caregiver name and international phone number.")
+    consent_at = None
+    if opted_in:
+        consent_at = (
+            existing.whatsapp_opt_in_at
+            if existing and existing.phone_e164 == number and existing.whatsapp_opt_in_at
+            else utc_now()
+        )
+    return api.register_caregiver(patient_id, name, number, whatsapp_opt_in_at=consent_at)
 
 
 def format_honest_notification_status(attempt: RemoteNotificationAttempt) -> str:

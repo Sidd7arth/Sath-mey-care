@@ -15,6 +15,7 @@ from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient, RemotePatient, RemoteSession
 from caresaar.core.time.clock import DEFAULT_TIMEZONE
 from caresaar.data.local.database import LocalDatabase
+from caresaar.data.sync.outbox_sync import SyncBatchOutcome
 from caresaar.domain.model.models import PatientProfile
 from caresaar.feature.caregiver.presenter import format_honest_notification_status
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
@@ -128,6 +129,11 @@ class PatientSetupPresenter:
             attempts = self._api.list_notifications(patient.id)
             return (format_honest_notification_status(attempts[-1]) if attempts
                     else "No caregiver alert has been submitted.")
+
+    def sync_pending_actions(self) -> SyncBatchOutcome:
+        """Try to send saved actions when the signed-in app is open."""
+        with closing(self.open_local_database()) as db:
+            return ReminderSyncWorker(db, self._api).sync_pending()
 
     def sign_out(self) -> None:
         self._api.set_bearer_token(None)

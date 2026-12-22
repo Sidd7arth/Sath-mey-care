@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
 
@@ -105,13 +106,16 @@ def test_upload_retry_reuses_consultation_id_and_transcript_edits(tmp_path: Path
     recorder.capture_step()
     artifact = recorder.stop_recording()
 
-    create_calls = 0
+    create_keys: list[str] = []
+    upload_calls = 0
     transcribe_calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal create_calls, transcribe_calls
+        nonlocal upload_calls, transcribe_calls
         if request.url.path == "/api/v1/consultations":
-            create_calls += 1
+            create_keys.append(json.loads(request.content)["request_id"])
+            if len(create_keys) == 1:
+                raise httpx.ReadTimeout("Response lost", request=request)
             return httpx.Response(
                 201,
                 json={
@@ -124,6 +128,7 @@ def test_upload_retry_reuses_consultation_id_and_transcript_edits(tmp_path: Path
                 },
             )
         if request.url.path == "/api/v1/consultations/consult-1/audio":
+            upload_calls += 1
             return httpx.Response(
                 200,
                 json={
@@ -174,16 +179,19 @@ def test_upload_retry_reuses_consultation_id_and_transcript_edits(tmp_path: Path
     rec_presenter = RecordingPresenter(recorder, uploader)
     rec_presenter.state.artifact = artifact
 
-    # First attempt fails at transcribe (503)
+    # Retry the lost create response with the same request ID.
+    assert rec_presenter.submit_recording("pat-1", "hi-IN") is None
+    assert uploader.status == UploadStatus.FAILED
     first = rec_presenter.submit_recording("pat-1", "hi-IN")
     assert first is None
     assert uploader.status == UploadStatus.UPLOADED
     assert uploader.consultation_id == "consult-1"
 
-    # Retry must reuse consult-1 (create_calls stays 1)
+    # Transcription retries reuse the uploaded recording.
     second = rec_presenter.submit_recording("pat-1", "hi-IN")
     assert second is not None
-    assert create_calls == 1
+    assert len(create_keys) == 2 and create_keys[0] == create_keys[1]
+    assert upload_calls == 1
 
     tr_presenter = TranscriptPresenter(api)
     state = tr_presenter.apply_remote_transcript(second)

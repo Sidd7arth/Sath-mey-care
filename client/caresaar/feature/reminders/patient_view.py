@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -27,6 +27,7 @@ class AndroidPatientReminders:
     def __init__(
         self, page: ft.Page, native: AndroidAlarmService, database_path: Path,
         patient: PatientProfile, language: str, on_back: Callable[[], None],
+        on_action_saved: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._page = page
         self._native = native
@@ -34,6 +35,7 @@ class AndroidPatientReminders:
         self._patient = patient
         self._language = language
         self._on_back = on_back
+        self._on_action_saved = on_action_saved
         self._playback = AndroidPlaybackBackend(native)
         self._card: ReminderCardView | None = None
         self._due = False
@@ -95,6 +97,8 @@ class AndroidPatientReminders:
                 self._message = "reminder_registration_failed"
             events.sort(key=lambda event: AlarmSpec.from_occurrence(event).trigger_at_utc)
             event = next((item for item in events if item.id == occurrence_id), None)
+            if event is None and occurrence_id is not None:
+                event = await asyncio.to_thread(self._find_unconfirmed, occurrence_id)
             if event is None and occurrence_id is None and events:
                 event = events[0]
             self._card, self._when, self._due = None, None, False
@@ -126,6 +130,13 @@ class AndroidPatientReminders:
     def _claim(self, event: ReminderEvent) -> bool:
         with closing(LocalDatabase(self._database_path)) as db:
             return db.claim_announcement(event)
+
+    def _find_unconfirmed(self, event_id: str) -> ReminderEvent | None:
+        with closing(LocalDatabase(self._database_path)) as db:
+            event = db.get_reminder_event(event_id)
+        if event and event.patient_id == self._patient.id and event.status == ReminderStatus.UNCONFIRMED:
+            return event
+        return None
 
     def _read_card(self, event_id: str, play: bool) -> ReminderCardView | None:
         with closing(LocalDatabase(self._database_path)) as db:
@@ -160,7 +171,8 @@ class AndroidPatientReminders:
             if (
                 event is None or event.patient_id != self._patient.id or not payload
                 or not payload["is_active"]
-                or event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED)
+                or (event.status not in (ReminderStatus.PENDING, ReminderStatus.SNOOZED)
+                    and not (taken and event.status == ReminderStatus.UNCONFIRMED))
                 or AlarmSpec.from_occurrence(event).trigger_at_utc > utc_now()
             ):
                 raise ValueError("Reminder is no longer available for acknowledgement.")
@@ -172,8 +184,10 @@ class AndroidPatientReminders:
             return
         self._busy = True
         self._update()
+        saved = False
         try:
             event = await asyncio.to_thread(self._act, self._card.event_id, taken)
+            saved = True
             self._card, self._when, self._due = None, None, False
             self._message = "status_acknowledged" if taken else "status_snoozed"
             try:
@@ -185,6 +199,8 @@ class AndroidPatientReminders:
         finally:
             self._busy = False
             self._update()
+        if saved and self._on_action_saved:
+            await self._on_action_saved()
 
     async def _taken(self) -> None:
         await self._record_action(True)
@@ -226,9 +242,13 @@ class AndroidPatientReminders:
             ])
             if self._card.verified_image_path:
                 controls.append(ft.Image(src=str(self._card.verified_image_path), height=160))
+            else:
+                controls.append(ft.Icon(ft.Icons.MEDICATION_OUTLINED, size=48, color=DEFAULT_THEME.accent))
             if self._due:
-                for key, handler in (("speak_reminder", self._speak), ("medicine_taken", self._taken), ("snooze", self._snooze)):
+                for key, handler in (("speak_reminder", self._speak), ("medicine_taken", self._taken)):
                     controls.append(ft.FilledButton(strings[key], on_click=handler, height=height, disabled=self._busy))
+                if self._card.status != ReminderStatus.UNCONFIRMED:
+                    controls.append(ft.FilledButton(strings["snooze"], on_click=self._snooze, height=height, disabled=self._busy))
         if self._alerts_blocked:
             controls.append(ft.OutlinedButton(strings["allow_reminder_notifications"], on_click=self._allow_notifications, height=height))
         if self._inexact:

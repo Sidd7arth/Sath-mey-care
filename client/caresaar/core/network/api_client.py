@@ -274,7 +274,9 @@ class CaresaarApiClient:
             kind = ErrorKind.SERVER_ERROR
         raise ClientError(kind=kind, message=message, diagnostic_id=diagnostic_id)
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    def _request(
+        self, method: str, url: str, *, allow_not_found: bool = False, **kwargs: Any
+    ) -> httpx.Response:
         try:
             with self._client() as client:
                 response = client.request(method, url, **kwargs)
@@ -283,7 +285,8 @@ class CaresaarApiClient:
                 kind=ErrorKind.NETWORK_UNAVAILABLE,
                 message="Could not reach the Caresaar backend. Offline reminders continue locally.",
             ) from exc
-        self._raise_for_response(response)
+        if not (allow_not_found and response.status_code == 404):
+            self._raise_for_response(response)
         return response
 
     def health_check(self) -> BackendHealth:
@@ -365,11 +368,15 @@ class CaresaarApiClient:
         self,
         patient_id: str,
         language_hint: str = "hi-IN",
+        *, request_id: UUID | None = None,
     ) -> RemoteConsultation:
+        payload = {"patient_id": patient_id, "language_hint": language_hint}
+        if request_id is not None:
+            payload["request_id"] = str(request_id)
         response = self._request(
             "POST",
             "/api/v1/consultations",
-            json={"patient_id": patient_id, "language_hint": language_hint},
+            json=payload,
         )
         return RemoteConsultation.model_validate(response.json())
 
@@ -506,7 +513,27 @@ class CaresaarApiClient:
                 "whatsapp_opt_in_at": whatsapp_opt_in_at.isoformat() if whatsapp_opt_in_at else None,
             },
         )
-        return RemoteCaregiver.model_validate(response.json())
+        return self._parse_primary_caregiver(response, patient_id, is_primary)
+
+    def get_primary_caregiver(self, patient_id: str) -> RemoteCaregiver | None:
+        response = self._request(
+            "GET", f"/api/v1/patients/{patient_id}/caregiver", allow_not_found=True
+        )
+        if response.status_code == 404:
+            return None
+        return self._parse_primary_caregiver(response, patient_id, True)
+
+    @staticmethod
+    def _parse_primary_caregiver(
+        response: httpx.Response, patient_id: str, is_primary: bool
+    ) -> RemoteCaregiver:
+        try:
+            contact = RemoteCaregiver.model_validate_json(response.content)
+            if contact.patient_id == patient_id and contact.is_primary == is_primary:
+                return contact
+        except ValidationError:
+            pass
+        raise ClientError(ErrorKind.SERVER_ERROR, "The caregiver response was invalid.")
 
     def list_notifications(self, patient_id: str) -> list[RemoteNotificationAttempt]:
         response = self._request("GET", f"/api/v1/patients/{patient_id}/notifications")
