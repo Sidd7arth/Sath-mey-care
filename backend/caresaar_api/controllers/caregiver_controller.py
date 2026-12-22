@@ -103,10 +103,10 @@ class CaregiverController:
         body: WhatsAppTestRequest,
         actor: AuthenticatedActor,
     ) -> WhatsAppTestResponse:
-        if self._settings.app_env == "production":
+        if self._settings.app_env != "development":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Development WhatsApp test endpoint is disabled in production.",
+                detail="The WhatsApp test endpoint requires a development server.",
             )
         patient_id = str(body.patient_id)
         self._repo.assert_patient_access(patient_id, actor.user_id)

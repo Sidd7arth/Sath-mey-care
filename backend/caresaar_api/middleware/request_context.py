@@ -21,6 +21,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         try:
             response = await call_next(request)
             response.headers["X-Request-ID"] = request_id
+            if request.url.path.startswith("/api/v1/"):
+                response.headers.setdefault("Cache-Control", "private, no-store")
             return response
         finally:
             request_id_ctx.reset(token)

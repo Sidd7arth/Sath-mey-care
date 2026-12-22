@@ -2,6 +2,7 @@
 
 import json
 from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 from caresaar_api.config.settings import Settings, get_settings
@@ -51,9 +52,13 @@ def test_keyless_browser_home(lang: str, monkeypatch: pytest.MonkeyPatch) -> Non
         assert client.get("/api/v1/patients/me", headers={"X-Dev-User-Id": "guest"}).status_code == 401
 
 
-def test_configured_speech_never_exposes_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_configured_speech_never_exposes_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credentials = tmp_path / "provider-credentials.json"
+    credentials.write_text("{}", encoding="utf-8")
     settings = Settings(
-        google_cloud_project_id="synthetic-project", google_application_credentials="/private/test",
+        google_cloud_project_id="synthetic-project", google_application_credentials=str(credentials),
         llm_api_key="test-only-secret",
     )
     monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)

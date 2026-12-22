@@ -79,10 +79,10 @@ async def require_authenticated_actor(
 ) -> AuthenticatedActor:
     """Resolve and verify the current authenticated user for protected routes."""
     if settings.auth_mode == "dev_local":
-        if settings.app_env == "production":
+        if settings.app_env != "development":
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Development auth mode cannot run in production.",
+                detail="Local authentication requires a development server.",
             )
         if authorization and authorization.lower().startswith("bearer dev:"):
             user_id = authorization[len("bearer dev:") :].strip()

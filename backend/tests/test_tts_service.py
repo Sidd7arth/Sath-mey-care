@@ -175,6 +175,9 @@ def test_demo_fixture_requires_development_actor_and_speaks_only_practice_text(
             tts_provider=GoogleTtsAdapter(settings=Settings()),
         )
         with TestClient(app) as client:
+            if env == "staging":
+                assert client.post(path, headers=headers, json=body).status_code == 503
+                continue
             assert client.post(path, json=body).status_code == 401
             assert (
                 client.post(
@@ -183,9 +186,6 @@ def test_demo_fixture_requires_development_actor_and_speaks_only_practice_text(
                 == 404
             )
             response = client.post(path, headers=headers, json=body)
-            if env == "staging":
-                assert response.status_code == 404
-                continue
             assert response.status_code == 200
             data = response.json()
             assert data["available"] is False
