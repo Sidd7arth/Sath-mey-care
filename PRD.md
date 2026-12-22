@@ -91,7 +91,7 @@ Needs:
 8. LLM returns structured fields with source quotations, confidence, and ambiguity/missing-field indicators.
 9. Medication enrichment retrieves matching details and image candidates. The app labels uncertain matches and allows review.
 10. Patient/caregiver edits and confirms extracted medicines and schedules.
-11. App saves the approved schedules in Room and synchronizes them to Supabase.
+11. App saves the approved schedules in app-private SQLite and synchronizes them to Supabase.
 12. Android schedules local reminders.
 13. At the scheduled time, a notification is posted and the reminder screen displays medicine image/name/strength/instructions and speaks a short announcement.
 14. Patient taps **Medicine Taken** to acknowledge, or chooses **Snooze**.
@@ -194,7 +194,7 @@ Acceptance criteria:
 Approved medication schedules must be stored locally and in the cloud.
 
 Acceptance criteria:
-- Room stores the data required to execute upcoming reminders without network access.
+- App-private SQLite stores the data required to execute upcoming reminders without network access.
 - Backend/Supabase stores the synchronized cloud record.
 - Patient timezone and local wall-clock schedule are preserved.
 - Repeated synchronization does not create duplicate schedules or reminder events.
@@ -371,7 +371,7 @@ These are demonstration criteria, not claims of clinical efficacy or production 
 | Similar medicine names/packaging | Match name + strength + form; show source; no image-only identification. |
 | Hindi-English code-switching errors | Test representative samples; permit transcript editing; disclose limitations. |
 | Android suppresses exact reminders | Explain/request permissions; test physical devices; provide settings guidance; never promise absolute delivery. |
-| Internet unavailable at reminder time | Local Room schedule, cached image/audio, local alarms. |
+| Internet unavailable at reminder time | Local SQLite schedule, cached image/audio, local alarms. |
 | WhatsApp token/template/API failure | Server-side integration, test template early, track request/provider status, honest failure state. |
 | Sensitive consultation data exposure | Consent, app-private storage, HTTPS, RLS, access controls, retention policy, redacted logs. |
 | 36-hour scope overrun | Protect P0 vertical slice; defer Alexa, dashboard, voice acknowledgement, analytics, and multi-caregiver support. |
@@ -387,7 +387,7 @@ These are demonstration criteria, not claims of clinical efficacy or production 
 - [ ] LLM returns schema-valid extraction with uncertainty/source support.
 - [ ] User reviews/edits/confirms before activation.
 - [ ] Medicine details/images are source-labelled and matched cautiously.
-- [ ] Approved schedule is persisted in Room and Supabase.
+- [ ] Approved schedule is persisted in SQLite and Supabase.
 - [ ] Local reminder fires in background with permissions granted.
 - [ ] Reminder shows visual medicine details and plays voice output.
 - [ ] Acknowledgement and snooze work.
