@@ -52,7 +52,8 @@ function discardInput(message = "") {
 }
 
 function stopRecording() {
-  if (recording?.recorder?.state !== "recording") return;
+  if (recording?.recorder?.state !== "recording" || recording.finishing) return;
+  recording.finishing = true;
   recording.recorder.stop();
   closeInput(recording);
   updateRecorder();
@@ -77,21 +78,23 @@ async function startRecording() {
     const fail = () => {
       if (recording === session) discardInput("recording_failed");
     };
-    session.stream.getAudioTracks().forEach((track) => track.addEventListener("ended", fail));
+    session.stream.getAudioTracks().forEach((track) => track.addEventListener("ended", () => {
+      if (!session.finishing) fail();
+    }));
     recorder.onerror = fail;
     recorder.ondataavailable = (event) => {
       if (recording === session && event.data.size) session.chunks.push(event.data);
     };
     recorder.onstop = () => {
-      closeInput(session);
       if (recording !== session) return;
-      recording = null;
-      if (session.chunks.length) {
-        clipUrl = URL.createObjectURL(new Blob(session.chunks, {type: recorder.mimeType}));
-        audio.src = clipUrl;
-      } else {
-        statusLabel = "recording_failed";
+      if (!session.finishing || !session.chunks.length) {
+        fail();
+        return;
       }
+      closeInput(session);
+      recording = null;
+      clipUrl = URL.createObjectURL(new Blob(session.chunks, {type: recorder.mimeType}));
+      audio.src = clipUrl;
       updateRecorder();
     };
     recorder.start();
@@ -159,7 +162,7 @@ byId("language").addEventListener("click", (event) => {
   updateRecorder();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && recording) discardInput("recording_interrupted");
+  if (document.hidden && recording && !recording.finishing) discardInput("recording_interrupted");
 });
 window.addEventListener("pagehide", () => {
   discardInput(supported ? "" : "mic_unavailable");

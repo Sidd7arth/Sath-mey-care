@@ -35,6 +35,16 @@ jobs:
       - name: Run unit, integration, security, and E2E tests
         run: pytest backend/tests client/tests -v
 
+      - name: Set up Node.js for the browser recorder tests
+        if: matrix.python-version == '3.13'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run browser recorder lifecycle tests
+        if: matrix.python-version == '3.13'
+        run: node --test client/tests/web_recorder.test.mjs
+
   postgres-rls:
     runs-on: ubuntu-latest
     services:
